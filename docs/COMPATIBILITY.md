@@ -4,62 +4,65 @@
 
 | Field | Value |
 | --- | --- |
-| Upstream | `Smithay/smithay` `master` |
-| Base revision | `a38bb709a0400759b6a4fab6129e0f1dd72808c3` (2026-11-19) |
-| better-smithay `master` | identical to the base; no custom commits yet |
-| Consumed by | better-niri `Cargo.toml`, both `smithay` and `smithay-drm-extras` |
+| Upstream base | `Smithay/smithay` `master` `a38bb709a0400759b6a4fab6129e0f1dd72808c3` |
+| First parent | `MEKCCK/smithay` `66b06706369ac97bbac2ef7711f7e85dd0d5a4fb` |
+| Second parent | `losnoco/smithay` `spicy-master` `dba9452b7a75896f69a12f961096e8d70c3b1020` |
+| Build commit | `2e8e9edbe8a89af91d6bf3369c379cff21af76ff` |
+| Consumed by | better-niri `integration/elite-base` |
 | MSRV | Rust 1.88 |
 
-Landed work is listed in [`INTEGRATIONS.md`](INTEGRATIONS.md).
+The docs merge commit after `2e8e9edb` does not change the crate; better-niri
+pins the build commit.
 
 ## Crates and feature coupling
 
-- `smithay` and `smithay-drm-extras` are built from the same commit. Updating one
-  without the other is a bug.
+- `smithay` and `smithay-drm-extras` come from the same commit.
 - better-niri currently enables:
   `backend_drm`, `backend_egl`, `backend_gbm`, `backend_libinput`,
   `backend_session_libseat`, `backend_udev`, `backend_winit`, `desktop`,
   `renderer_gl`, `renderer_pixman`, `renderer_multi`, `use_system_lib`,
   `wayland_frontend`.
-- Planned addition for the optional Vulkan renderer:
-  `renderer_vulkan` (plus whatever backend feature the renderer requires).
-  GLES builds must not enable it.
-- `smithay-drm-extras` is currently untouched by all audited forks; keep it at
-  upstream unless a DRM feature requires a change.
+- Vulkan support lives behind Smithay's `renderer_vulkan` feature. GLES builds
+  must not enable it; better-niri will expose a separate `vulkan` feature.
+- `smithay-drm-extras` is unchanged from upstream in this integration; keep it
+  at the same commit.
 
-## Source lineage
+## Protocol/feature coverage
 
-| Feature area | Fork | Revision audited |
-| --- | --- | --- |
-| Colour/HDR/Vulkan/SurfaceBarrier | `losnoco/smithay` `spicy-master` | `dba9452b` (50 commits over `79bbed5e`) |
-| Colour rebase + seat filter | `MEKCCK/smithay` | `66b0670` (16 commits over `8a270232`) |
-| Async flip groundwork | `urayde/smithay` | `17fd83d` |
-| HDR reference | `reverb256/smithay` `hdr-modern` | `09e5147` (audited, not chosen) |
-| HDR/colour reference | `dividebysandwich/smithay` | audited via the niri lineage |
+Included by this fork (not upstream at `a38bb709`):
 
-## Known compatibility constraints
+- `wp_color_management_v1` / `wp_color_representation_v1`.
+- DRM connector colour state (`Colorspace`, `HDR_OUTPUT_METADATA`, max bpc).
+- DRM colour pipelines (`drm_colorop`) and direct-scan-out programming.
+- `wp_tearing_control_v1` server and DRM async page flips.
+- SurfaceBarrier / delayed blockers.
+- Vulkan renderer (feature-gated).
+- Per-client seat filtering.
 
-1. **Surface cache / transaction API drift.** losnoco's colour code targets
-   Smithay from 2026-09-22; upstream has since reworked surface cache access and
-   delayed transactions. MEKCCK's `fb3300c2` is the reference adaptation.
-2. **xdg-decoration v2** is upstream now; do not keep the fork commit that adds
-   version 2.
-3. **Vulkan renderer** depends on DRM/GBM allocation and sync code; it cannot be
-   taken without the async-flip and fence changes it was built on.
-4. **Nvidia DRM colour pipelines** are special-cased in the fork (`FMT` matrix,
-   ILUT, floating-point framebuffers). Do not remove those guards during rebases;
-   they prevent kernel/driver errors.
-5. **Seat filtering** changes global advertisement per client. Verify with
-   multi-seat clients and the agent seat before enabling by default.
-6. **Tearing control** is a Wayland protocol plus async commit support; drivers
-   without async flip support must fall back to blocking commits.
+Already upstream, not fork work: `fifo`, `drm_syncobj`, `commit_timing`,
+`content_type`, `pointer_warp`, `image_copy_capture`, `background_effect`,
+`xdg_toplevel_tag`, xdg-decoration v2.
+
+## Known constraints
+
+1. **Surface-cache / transaction drift.** losnoco's colour code targets Smithay
+   from 2026-09-22. MEKCCK's `fb3300c2` adaptation is part of the first parent;
+   re-check after every upstream merge.
+2. **Nvidia guards.** Floating-point framebuffer and ILUT/FMT handling in the
+   DRM colour code prevents driver errors; do not remove them during rebases.
+3. **Vulkan coupling.** The renderer depends on the async/flip/fence work and
+   the DRM/GBM allocator. It cannot be taken in isolation.
+4. **Tearing fallback.** Drivers without async flip support must fall back to a
+   blocking commit.
+5. **Seat filtering** changes per-client global advertisement; validate with the
+   agent seat and multi-seat clients.
+6. **No committed path override.** Use the local `cargo --config` patch command
+   from better-niri's `docs/COMPATIBILITY.md`; a committed path breaks clean
+   checkouts and CI.
 
 ## Version policy
 
-- Track upstream `master` rather than release tags, matching niri's practice of
-  pinning a commit.
-- A pin bump is a reviewed commit that updates better-smithay, the two `rev`
-  lines in better-niri, `Cargo.lock`, and this document.
-- Never depend on a branch name in better-niri; always use a full commit hash.
-- Do not publish a better-smithay release while it contains unreviewed
-  experimental features; niri pins commits, not versions.
+- Track upstream `master` by commit, matching niri.
+- A pin bump updates better-smithay, both `rev` lines in better-niri,
+  `Cargo.lock`, and better-niri's compatibility document in one reviewed commit.
+- Never depend on a branch name in better-niri.

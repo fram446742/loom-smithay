@@ -1,87 +1,97 @@
 # better-smithay integration plan and provenance
 
-better-smithay is the single Smithay fork used by better-niri. At audit time it
-is exactly upstream Smithay `a38bb709` (the revision niri upstream pins), with no
-custom commits. This document defines how feature work will be added and where it
-comes from.
+better-smithay is the single Smithay fork used by better-niri. The current
+integration branch makes **MEKCCK/smithay the first parent** and layers the
+losnoco graphics work on top, so the colour-management implementation that
+niri-elite already uses is preserved.
 
-## 1. Ground rules
+## 1. Current state
 
-- Base: `Smithay/smithay` `master`.
-- One fork, one pin. better-niri references a single commit for both `smithay`
-  and `smithay-drm-extras`.
-- Feature commits are grouped by capability, preserve original authorship and
-  carry the source repository/commit in the message (`cherry-pick -x`).
-- When upstream lands an equivalent, delete our commit and rebase the remainder.
-- No mixing of unrelated forks' branches: port commits, not branch tips.
-- Vulkan stays behind Smithay's `renderer_vulkan` feature; GLES must always build
-  and work without it.
-- Do not modify `smithay-drm-extras` unless a feature requires it. If it changes,
-  both crates move together.
+| Field | Value |
+| --- | --- |
+| Branch | `integration/elite-base` |
+| Build commit | `2e8e9edbe8a89af91d6bf3369c379cff21af76ff` |
+| First parent | `MEKCCK/smithay` `66b06706369ac97bbac2ef7711f7e85dd0d5a4fb` (`elite-color-management`) |
+| Second parent | `losnoco/smithay` `spicy-master` `dba9452b7a75896f69a12f961096e8d70c3b1020` |
+| Upstream base | `Smithay/smithay` `master` `a38bb709a0400759b6a4fab6129e0f1dd72808c3` |
+| Consumed by | better-niri `integration/elite-base` (same commit for `smithay` and `smithay-drm-extras`) |
 
-## 2. Planned commit groups
+Verified:
 
-| Group | Contents | Source |
-| --- | --- | --- |
-| Colour management / HDR | `wp_color_management_v1` + `wp_color_representation_v1`, image descriptions (PQ/BT.2020, sRGB, gamma, extended-linear/scRGB, custom primaries, BT.2100), surface feedback, connector colour state, DRM colour pipelines (drm_colorop), GLES colour transforms | losnoco/smithay `c3b85c9e`, `29db5bce`, `db1c0719`, `fb41e9a4`, `650a3457`; MEKCCK `6a158afd`, `8cd0fe0c`, `1397aa4e`, `69f415cb`, `0fceee8b` |
-| Async flips / tearing | DRM async page flip, per-plane async formats, pending/queued frame access, `wp_tearing_control_v1` server | losnoco `7a7cbfed`, `68ef76c1`, `9e4ef8ad`, `a98fe4e7`, `b0832b49`, `0147580a`, `dba9452b`; urayde/smithay `17fd83d`; MEKCCK `6df9a643` |
-| SurfaceBarrier / transactions | delayed blockers, multi-surface barrier, atomic group application, release tracking | losnoco `f06a5999`, `0a12ae58`, `4a33ddb7`, `1e5b84d1`, `556930ca` |
-| Vulkan renderer | Vulkan backend allocator integration, renderer, texture import, custom shader programs, sync/fence interop, multi-GPU, capture helpers | losnoco `02631cb5`, `560cb473`, `c44575be`, `33617bb7`, `81e55219`, `1666159d`, `3cd5389b`, `17ba7822`, `0a163213`, `451815b0`, `707edde8`, `a3e90fa5` |
-| Colour fixes for newer upstream | surface-cache adaptation, floating-point framebuffer handling, Nvidia FMT/ILUT rules, CRTC gamma LUT encode | MEKCCK `fb3300c2`; losnoco `a6a4be6d`, `cee8872a`, `c5c2d494`, `064e3066` |
-| Seat filtering | per-client seat global filter (agent seat) | MEKCCK `32e62b9d` |
+- `cargo check -p smithay` with niri's GLES feature set: pass.
+- `cargo check -p smithay --all-features` (Vulkan): pass.
+- better-niri `cargo check --workspace`, 652 tests, clippy without errors, fmt:
+  pass against this pin.
 
-Protocols already upstream in Smithay and **not** part of our fork work:
-`fifo`, `drm_syncobj`, `commit_timing`, `content_type`, `pointer_warp`,
-`image_copy_capture`, `background_effect`, `xdg_toplevel_tag`, `xdg_decoration`
-v2.
+Not verified: any hardware behaviour.
 
-## 3. Merge spike results (2026-11-23)
+## 2. What each parent contributes
 
-Performed on scratch branches in better-smithay; aborted afterwards, nothing was
-committed.
+### MEKCCK/smithay (first parent, primary colour implementation)
 
-| Merge | Upstream base | Conflicts |
-| --- | --- | --- |
-| `losnoco/spicy-master` `dba9452b` (50 commits) | `a38bb709` | 3 files: `CHANGELOG.md`, `anvil/src/udev.rs`, `src/wayland/shell/xdg/decoration.rs` |
-| `MEKCCK/smithay` `66b0670` (16 commits) | `a38bb709` | 1 file: `anvil/src/udev.rs` |
+- Stabilised `wp_color_management_v1` / `wp_color_representation_v1`.
+- Image descriptions: PQ/BT.2020, sRGB, gamma, extended-linear/scRGB, custom
+  primaries, Windows BT.2100, extended target volume.
+- Surface feedback, stable identities and change notifications.
+- DRM connector colour state in atomic commits.
+- GLES renderer-level texture program override and solid-colour transforms.
+- DRM async page flips and `wp_tearing_control_v1`.
+- Per-client seat global filtering (needed by niri-elite's agent seat).
 
-Interpretation:
+Key commits: `360134fb`, `8cd0fe0c`, `6a158afd`, `bd025ca0`, `0fceee8b`,
+`69f415cb`, `1397aa4e`, `66b06706`, `e0993712`, `ce205532`, `7b5f3847`,
+`6df9a643`, `32e62b9d`.
 
-- File-level conflicts are small, but **compilation is the real test**: losnoco's
-  colour code predates 84 upstream commits, including the surface-cache and
-  transaction reworks. MEKCCK already adapted part of it (`fb3300c2`).
-- `xdg-decoration` version 2 is now upstream; drop the losnoco commit that
-  duplicates it.
-- `anvil` is an example compositor, not used by niri; resolving it is trivial
-  and should not block a Smithay pin.
+### losnoco/smithay (second parent, Vulkan and presentation)
 
-Do not treat the low conflict count as a finished merge.
+- Vulkan renderer, texture import, custom fragment programs, multi-GPU backend,
+  implicit-sync/fence interop, capture helpers and PQ/white-point handling.
+- DRM colour pipelines (`drm_colorop`), per-plane pipeline discovery, programming
+  for direct scan-out, CRTC gamma LUT encode offload, cursor-plane transforms.
+- SurfaceBarrier/delayed blockers and transaction rework.
+- Async flip request testing, pending/queued frame access, per-element scan-out
+  denial, Nvidia colour guards.
+- Tone-mapping/luminance helpers (`ImageDescription::max_luminance`).
 
-## 4. Rebase procedure when upstream moves
+Key commits: `29db5bce`, `c3b85c9e`, `a364187f`, `7e9cdda2`…`83e77290`,
+`f06a5999`…`556930ca`, `9e4ef8ad`…`0147580a`, `db1c0719`, `fb41e9a4`,
+`a6a4be6d`, `650a3457`, `560cb473`…`8665ae26`, `a3e90fa5`, `dba9452b`.
 
-```sh
-git fetch upstream master
-git switch master
-git merge upstream/master
-# drop commits whose functionality is upstream
-# fix API drift
-cargo check --workspace --all-features
-```
+## 3. Merge resolutions
 
-Then update better-niri's two `rev` lines and `Cargo.lock`, and run niri's
-`cargo check --workspace` with the local patch command from niri's
-`docs/COMPATIBILITY.md`.
+- `src/wayland/color/management/mod.rs`: the two versions were identical apart
+  from `ImageDescription::max_luminance`, which is kept from losnoco.
+- `src/wayland/tearing_control/mod.rs`: documentation-only difference; kept
+  MEKCCK's text.
+- `src/backend/drm/mod.rs`, `surface/mod.rs`, `renderer/element/mod.rs`: added
+  losnoco's colour-pipeline module, imports and `ColorTransformUnsupported`
+  variant.
+- `src/backend/drm/surface/atomic.rs`: kept losnoco's async request test path and
+  `color_pipeline: None` field.
+- `src/backend/drm/compositor/mod.rs`: added losnoco's colour-pipeline helpers,
+  post-blend draining, async presentation-mode handling and richer test-failure
+  logging; MEKCCK's connector/HDR state remains.
+- `anvil/udev.rs`: kept the async-aware vblank throttle.
+- `xdg-decoration`: upstream's version 2 wins; the fork duplicate is dropped.
 
-## 5. Validation expectations
+## 4. Rules
 
-A Smithay feature is not done until:
+- One fork, one pin: better-niri always references a single commit for both
+  `smithay` and `smithay-drm-extras`.
+- Feature commits stay grouped and attributed (`cherry-pick -x`); when upstream
+  lands an equivalent, drop our commit and rebase the remainder.
+- Do not mix unrelated fork branches. Port commits, not branch tips.
+- Vulkan remains behind Smithay's `renderer_vulkan` feature; GLES must always
+  build without it.
+- `smithay-drm-extras` moves together with `smithay` even when unchanged.
+- No committed path override; local development uses the `cargo --config` patch
+  documented in better-niri's `docs/COMPATIBILITY.md`.
 
-- The exact revision is consumed by better-niri and the workspace builds.
-- GLES-only builds still work.
-- Vulkan builds work when the feature is enabled, or fail with a clear
-  configuration error, never a runtime panic.
-- DRM features have a driver fallback (async flip → blocking commit, colour
-  pipeline → GLES composition).
-- niri's headless visual tests still pass.
-- The hardware matrix in better-niri's `docs/TESTING.md` is updated with real
-  results.
+## 5. Next steps
+
+1. Port niri-spicy's niri-side Vulkan renderer and HDR/colour wiring onto the
+   elite base, using this Smithay tree.
+2. Add per-feature protocol tests and the hardware matrix from better-niri's
+   `docs/TESTING.md`.
+3. When upstream Smithay stabilises colour management, replace the private
+   commits with the upstream versions and re-pin.
