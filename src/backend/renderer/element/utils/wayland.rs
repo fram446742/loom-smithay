@@ -23,8 +23,11 @@ pub fn select_dmabuf_feedback<'a>(
 
     match state.presentation_state {
         RenderElementPresentationState::Rendering { reason } => match reason {
-            Some(RenderingReason::FormatUnsupported) | Some(RenderingReason::ScanoutFailed) => {
-                scanout_feedback
+            Some(RenderingReason::FormatUnsupported)
+            | Some(RenderingReason::ScanoutFailed)
+            | Some(RenderingReason::ColorTransformUnsupported) => scanout_feedback,
+            Some(RenderingReason::AsyncFormatUnsupported) | Some(RenderingReason::AsyncScanoutFailed) => {
+                async_feedback
             }
             Some(RenderingReason::AsyncFormatUnsupported) | Some(RenderingReason::AsyncScanoutFailed) => {
                 async_feedback

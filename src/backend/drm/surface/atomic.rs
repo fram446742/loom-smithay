@@ -556,6 +556,7 @@ impl AtomicDrmSurface {
                     damage_clips: None,
                     fb: test_buffer.fb,
                     fence: None,
+                    color_pipeline: None,
                 }),
             };
 
@@ -631,6 +632,7 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                color_pipeline: None,
             }),
         };
 
@@ -693,6 +695,7 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                color_pipeline: None,
             }),
         };
         // re-resolve the pending color state for the new connector set
@@ -758,6 +761,7 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                color_pipeline: None,
             }),
         };
         let req = AtomicRequest::build_request(
@@ -881,6 +885,7 @@ impl AtomicDrmSurface {
                 damage_clips: None,
                 fb: test_buffer.fb,
                 fence: None,
+                color_pipeline: None,
             }),
         };
 
@@ -1089,6 +1094,7 @@ impl AtomicDrmSurface {
                     damage_clips: None,
                     fb: test_buffer.fb,
                     fence: None,
+                    color_pipeline: None,
                 }),
             };
 
@@ -1165,16 +1171,35 @@ impl AtomicDrmSurface {
         let removed = current_conns.difference(&pending_conns);
         let prop_mapping = self.prop_mapping.read().unwrap();
 
-        let req = AtomicRequest::build_request(
-            &prop_mapping,
-            self.crtc,
-            Some(pending.blob),
-            pending.vrr,
-            Some(&pending.resolved_color),
-            &pending_conns,
-            removed,
-            &*planes,
-        )?;
+        // An async page flip may not change any property besides the plane framebuffer, and the
+        // kernel compares blob properties by id. Our mode blob can differ from the one the kernel
+        // holds without the mode itself differing (we never commit it when the CRTC already had
+        // that mode, for example after a compositor restart or a session resume), which makes
+        // every async test fail on MODE_ID. So test exactly what `page_flip` will send: no mode
+        // blob and no connector state.
+        let req = if async_commit {
+            AtomicRequest::build_request(
+                &prop_mapping,
+                self.crtc,
+                None,
+                current.vrr,
+                None,
+                [],
+                [],
+                &*planes,
+            )?
+        } else {
+            AtomicRequest::build_request(
+                &prop_mapping,
+                self.crtc,
+                Some(pending.blob),
+                pending.vrr,
+                Some(&pending.resolved_color),
+                &pending_conns,
+                removed,
+                &*planes,
+            )?
+        };
 
         let mut flags = AtomicCommitFlags::TEST_ONLY;
         if allow_modeset {
@@ -1503,8 +1528,9 @@ impl AtomicDrmSurface {
         let old_blob = std::mem::replace(&mut pending.blob, blob);
         let _ = self.fd.destroy_property_blob(old_blob.into());
 
-        // Same for the HDR metadata blob; the pending color state then re-asserts itself on the
-        // next commit, since the re-read current state reflects whatever survived.
+        // Re-initialize the HDR metadata blob, which might have gotten lost after
+        // suspend/resume; the pending color state then re-asserts itself on the next commit,
+        // since the re-read current state reflects whatever survived.
         if let Some(meta) = pending.color_state.hdr_metadata {
             let hdr_blob = self
                 .fd
@@ -1605,43 +1631,15 @@ impl From<Transform> for DrmRotation {
     }
 }
 
-#[cfg(test)]
-mod test {
-    use crate::{
-        backend::drm::surface::atomic::to_fixed,
-        utils::{Physical, Rectangle},
-    };
-
-    use super::AtomicDrmSurface;
-
-    fn is_send<S: Send>() {}
-
-    #[test]
-    fn surface_is_send() {
-        is_send::<AtomicDrmSurface>();
-    }
-
-    #[test]
-    fn test_fixed_point() {
-        let geometry: Rectangle<f64, Physical> = Rectangle::from_size((1920.0, 1080.0).into());
-        let fixed = to_fixed(geometry.size.w) as u64;
-        assert_eq!(125829120, fixed);
-    }
-
-    #[test]
-    fn test_fractional_fixed_point() {
-        let geometry: Rectangle<f64, Physical> = Rectangle::from_size((1920.1, 1080.0).into());
-        let fixed = to_fixed(geometry.size.w) as u64;
-        assert_eq!(125835674, fixed);
-    }
-}
-
 #[cfg(debug_assertions)]
 struct AtomicRequest<'a> {
     mapping: &'a PropMapping,
     crtc_props: HashMap<crtc::Handle, HashMap<&'static str, property::Value<'a>>>,
     connector_props: HashMap<connector::Handle, HashMap<&'static str, property::Value<'a>>>,
     plane_props: HashMap<plane::Handle, HashMap<&'static str, property::Value<'a>>>,
+    // Properties of colorop objects (plane color pipelines); raw since they are neither
+    // name-unique nor per-plane.
+    colorop_props: Vec<(drm::control::RawResourceHandle, property::Handle, u64)>,
 }
 
 #[cfg(not(debug_assertions))]
@@ -1658,6 +1656,7 @@ impl fmt::Debug for AtomicRequest<'_> {
             .field("crtcs", &self.crtc_props)
             .field("connectors", &self.connector_props)
             .field("plane", &self.plane_props)
+            .field("colorops", &self.colorop_props)
             .finish()
     }
 }
@@ -1670,6 +1669,7 @@ impl<'a> AtomicRequest<'a> {
             crtc_props: HashMap::new(),
             connector_props: HashMap::new(),
             plane_props: HashMap::new(),
+            colorop_props: Vec::new(),
         }
     }
 
@@ -1823,6 +1823,19 @@ impl<'a> AtomicRequest<'a> {
                     name: "IN_FENCE_FD",
                 });
             }
+            if self.mapping.plane_prop_handle(handle, "COLOR_PIPELINE").is_ok() {
+                if let Some(pipeline) = config.color_pipeline {
+                    plane_props.insert("COLOR_PIPELINE", property::Value::Unknown(pipeline.pipeline_id()));
+                    self.colorop_props.extend_from_slice(pipeline.props());
+                } else {
+                    plane_props.insert("COLOR_PIPELINE", property::Value::Unknown(0));
+                }
+            } else if config.color_pipeline.is_some() {
+                return Err(Error::UnknownProperty {
+                    handle: handle.into(),
+                    name: "COLOR_PIPELINE",
+                });
+            }
         } else {
             self.reset_plane(handle)?;
         }
@@ -1861,6 +1874,9 @@ impl<'a> AtomicRequest<'a> {
         if self.mapping.plane_prop_handle(plane, "IN_FENCE_FD").is_ok() {
             plane_props.insert("IN_FENCE_FD", property::Value::SignedRange(-1));
         }
+        if self.mapping.plane_prop_handle(plane, "COLOR_PIPELINE").is_ok() {
+            plane_props.insert("COLOR_PIPELINE", property::Value::Unknown(0));
+        }
         Ok(())
     }
 
@@ -1881,6 +1897,9 @@ impl<'a> AtomicRequest<'a> {
             for (name, value) in props {
                 req.add_property(*plane, self.mapping.plane_prop_handle(*plane, name)?, *value);
             }
+        }
+        for &(colorop, prop, value) in &self.colorop_props {
+            req.add_raw_property(colorop, prop, value);
         }
 
         Ok(req)
@@ -2106,6 +2125,23 @@ impl<'a> AtomicRequest<'a> {
                     name: "IN_FENCE_FD",
                 });
             }
+            if let Ok(prop) = self.mapping.plane_prop_handle(handle, "COLOR_PIPELINE") {
+                if let Some(pipeline) = config.color_pipeline {
+                    self.request
+                        .add_property(handle, prop, property::Value::Unknown(pipeline.pipeline_id()));
+                    for &(colorop, colorop_prop, value) in pipeline.props() {
+                        self.request.add_raw_property(colorop, colorop_prop, value);
+                    }
+                } else {
+                    self.request
+                        .add_property(handle, prop, property::Value::Unknown(0));
+                }
+            } else if config.color_pipeline.is_some() {
+                return Err(Error::UnknownProperty {
+                    handle: handle.into(),
+                    name: "COLOR_PIPELINE",
+                });
+            }
         } else {
             self.reset_plane(handle)?;
         }
@@ -2190,6 +2226,10 @@ impl<'a> AtomicRequest<'a> {
             self.request
                 .add_property(plane, prop, property::Value::SignedRange(-1));
         }
+        if let Ok(prop) = self.mapping.plane_prop_handle(plane, "COLOR_PIPELINE") {
+            self.request
+                .add_property(plane, prop, property::Value::Unknown(0));
+        }
         Ok(())
     }
 
@@ -2199,6 +2239,7 @@ impl<'a> AtomicRequest<'a> {
 }
 
 impl<'a> AtomicRequest<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn build_request(
         mapping: &'a PropMapping,
         crtc: crtc::Handle,
@@ -2236,5 +2277,36 @@ impl<'a> AtomicRequest<'a> {
         }
 
         Ok(req)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use crate::{
+        backend::drm::surface::atomic::to_fixed,
+        utils::{Physical, Rectangle},
+    };
+
+    use super::AtomicDrmSurface;
+
+    fn is_send<S: Send>() {}
+
+    #[test]
+    fn surface_is_send() {
+        is_send::<AtomicDrmSurface>();
+    }
+
+    #[test]
+    fn test_fixed_point() {
+        let geometry: Rectangle<f64, Physical> = Rectangle::from_size((1920.0, 1080.0).into());
+        let fixed = to_fixed(geometry.size.w) as u64;
+        assert_eq!(125829120, fixed);
+    }
+
+    #[test]
+    fn test_fractional_fixed_point() {
+        let geometry: Rectangle<f64, Physical> = Rectangle::from_size((1920.1, 1080.0).into());
+        let fixed = to_fixed(geometry.size.w) as u64;
+        assert_eq!(125835674, fixed);
     }
 }
