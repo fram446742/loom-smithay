@@ -33,6 +33,9 @@ pub mod glow;
 #[cfg(feature = "renderer_pixman")]
 pub mod pixman;
 
+#[cfg(feature = "renderer_vulkan")]
+pub mod vulkan;
+
 mod color;
 pub use color::Color32F;
 
@@ -65,6 +68,15 @@ use sync::SyncPoint;
 // Use `--features renderer_test` when running doc tests manually.
 #[cfg(any(feature = "renderer_test", test, doctest))]
 pub mod test;
+
+/// Hint for DRM backend on how the surface should be presented
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentationMode {
+    /// Vertical synchronization
+    VSync,
+    /// Tearing presentationres
+    Async,
+}
 
 /// Identifies a renderer context for a specific texture type.
 ///

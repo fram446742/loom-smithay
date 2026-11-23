@@ -63,6 +63,7 @@
 //!         exporter::gbm::GbmFramebufferExporter,
 //!         DrmSurface,
 //!     },
+//!     backend::renderer::PresentationMode,
 //!     output::{Output, PhysicalProperties, Subpixel},
 //!     utils::Size,
 //! };
@@ -109,7 +110,7 @@
 //!
 //! # let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
 //! let render_frame_result = compositor
-//!     .render_frame::<_, _>(&mut renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT)
+//!     .render_frame::<_, _>(&mut renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT, PresentationMode::VSync)
 //!     .expect("failed to render frame");
 //!
 //! if !render_frame_result.is_empty {
@@ -125,9 +126,11 @@
 //! }
 //! ```
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fmt::Debug,
     io::ErrorKind,
+    ops::RangeInclusive,
     os::unix::io::{AsFd, OwnedFd},
     str::FromStr,
     sync::Arc,
@@ -135,7 +138,7 @@ use std::{
 
 use drm::{
     Device, DriverCapability,
-    control::{Device as _, Mode, PlaneType, connector, crtc, framebuffer, plane},
+    control::{Device as _, Mode, PageFlipFlags, PlaneType, connector, crtc, framebuffer, plane, property},
 };
 use drm_fourcc::{DrmFormat, DrmFourcc, DrmModifier};
 use indexmap::{IndexMap, IndexSet};
@@ -159,11 +162,12 @@ use crate::{
         },
         drm::{DrmError, PlaneDamageClips, plane_has_property},
         renderer::{
-            Bind, Color32F, DebugFlags, Renderer, RendererSuper, Texture, buffer_y_inverted,
+            Bind, Color32F, DebugFlags, PresentationMode, Renderer, RendererSuper, Texture,
+            buffer_y_inverted,
             damage::{Error as OutputDamageTrackerError, OutputDamageTracker},
             element::{
                 Element, Id, Kind, RenderElement, RenderElementPresentationState, RenderElementState,
-                RenderElementStates, RenderingReason, UnderlyingStorage,
+                RenderElementStates, RenderingReason, UnderlyingStorage, WeakId,
             },
             sync::SyncPoint,
             utils::{CommitCounter, DamageBag},
@@ -171,11 +175,13 @@ use crate::{
     },
     output::OutputModeSource,
     utils::{Buffer as BufferCoords, DevPath, Physical, Point, Rectangle, Scale, Size, Transform},
-    wayland::{shm, single_pixel_buffer},
+    wayland::{dmabuf::get_dmabuf, shm, single_pixel_buffer},
 };
 
 use super::{
     DrmSurface, Framebuffer, PlaneClaim, PlaneInfo, Planes,
+    color::{Colorspace, ConnectorColorState},
+    colorop::{ColorPipeline, OwnedBlob, PostBlendEncode, ResolvedColorPipeline, ScanoutColorTransform},
     error::AccessError,
     exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter, gbm::NodeFilter},
     surface::VrrSupport,
@@ -192,6 +198,14 @@ impl RenderElementState {
         RenderElementState {
             visible_area,
             presentation_state: RenderElementPresentationState::ZeroCopy,
+            needs_capture: false,
+        }
+    }
+
+    pub(crate) fn zero_copy_async(visible_area: usize) -> Self {
+        RenderElementState {
+            visible_area,
+            presentation_state: RenderElementPresentationState::Async,
             needs_capture: false,
         }
     }
@@ -487,12 +501,18 @@ struct PlaneConfig<B: Buffer, F: Framebuffer> {
     pub damage_clips: Option<PlaneDamageClips>,
     pub plane_claim: PlaneClaim,
     pub sync: Option<(SyncPoint, Option<Arc<OwnedFd>>)>,
+    pub color_pipeline: Option<Arc<ResolvedColorPipeline>>,
 }
 
 impl<B: Buffer, F: Framebuffer> PlaneConfig<B, F> {
     #[inline]
     pub fn is_compatible(&self, other: &PlaneConfig<B, F>) -> bool {
-        self.properties.is_compatible(&other.properties)
+        let color_pipeline_compatible = match (&self.color_pipeline, &other.color_pipeline) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        };
+        self.properties.is_compatible(&other.properties) && color_pipeline_compatible
     }
 }
 
@@ -505,6 +525,7 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneConfig<B, F> {
             damage_clips: self.damage_clips.clone(),
             plane_claim: self.plane_claim.clone(),
             sync: self.sync.clone(),
+            color_pipeline: self.color_pipeline.clone(),
         }
     }
 }
@@ -515,6 +536,8 @@ struct PlaneElementState {
     commit: CommitCounter,
     z_index: usize,
     cursor_size: Option<Size<i32, Physical>>,
+    /// For cursor planes: whether the contents went through the post-blend cursor transform.
+    cursor_post_blend: bool,
 }
 
 #[derive(Debug)]
@@ -568,6 +591,7 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneState<B, F> {
 #[derive(Debug)]
 struct FrameState<B: Buffer, F: Framebuffer> {
     planes: SmallVec<[(plane::Handle, PlaneState<B, F>); 10]>,
+    async_flip_failed: bool,
 }
 
 impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
@@ -644,11 +668,23 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                 .map(|info| (info.handle, PlaneState::default())),
         );
 
-        FrameState { planes: tmp }
+        FrameState {
+            planes: tmp,
+            async_flip_failed: false,
+        }
     }
 }
 
 impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+    fn is_fully_compatible(&self, previous_frame: &Self) -> bool {
+        self.planes.iter().all(|(handle, state)| {
+            previous_frame
+                .plane_state(*handle)
+                .map(|other| state.is_compatible(other))
+                .unwrap_or(false)
+        })
+    }
+
     #[profiling::function]
     #[inline]
     fn set_state(&mut self, plane: plane::Handle, state: PlaneState<B, F>) {
@@ -667,6 +703,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         plane: plane::Handle,
         state: PlaneState<B, F>,
         allow_modeset: bool,
+        presentation_mode: PresentationMode,
     ) -> Result<(), DrmError> {
         let current_config = match self.plane_state_mut(plane) {
             Some(config) => config,
@@ -675,7 +712,11 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         let backup = current_config.clone();
         *current_config = state;
 
-        let res = surface.test_state(self.build_planes(surface, supports_fencing, true), allow_modeset);
+        let res = surface.test_state(
+            self.build_planes(surface, supports_fencing, true),
+            allow_modeset,
+            presentation_mode == PresentationMode::Async,
+        );
 
         if res.is_err() {
             // test failed, restore previous state
@@ -697,14 +738,10 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         supports_fencing: bool,
         allow_modeset: bool,
         allow_partial_update: bool,
+        presentation_mode: PresentationMode,
     ) -> Result<(), DrmError> {
         let needs_test = self.planes.iter().any(|(_, state)| state.needs_test);
-        let is_fully_compatible = self.planes.iter().all(|(handle, state)| {
-            previous_frame
-                .plane_state(*handle)
-                .map(|other| state.is_compatible(other))
-                .unwrap_or(false)
-        });
+        let is_fully_compatible = self.is_fully_compatible(previous_frame);
 
         if allow_partial_update && (!needs_test || is_fully_compatible) {
             trace!("skipping fully compatible state test");
@@ -717,6 +754,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         let res = surface.test_state(
             self.build_planes(surface, supports_fencing, allow_partial_update),
             allow_modeset,
+            presentation_mode == PresentationMode::Async,
         );
 
         if res.is_ok() {
@@ -734,12 +772,11 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         surface: &DrmSurface,
         supports_fencing: bool,
         allow_partial_update: bool,
-        event: bool,
     ) -> Result<(), crate::backend::drm::error::Error> {
         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
         surface.commit(
             self.build_planes(surface, supports_fencing, allow_partial_update),
-            event,
+            PageFlipFlags::EVENT,
         )
     }
 
@@ -749,12 +786,12 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         surface: &DrmSurface,
         supports_fencing: bool,
         allow_partial_update: bool,
-        event: bool,
+        flip_flags: PageFlipFlags,
     ) -> Result<(), crate::backend::drm::error::Error> {
         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
         surface.page_flip(
             self.build_planes(surface, supports_fencing, allow_partial_update),
-            event,
+            flip_flags,
         )
     }
 
@@ -819,6 +856,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                         .sync
                         .as_ref()
                         .and_then(|(_, fence)| fence.as_ref().map(|fence| fence.as_fd())),
+                    color_pipeline: config.color_pipeline.as_deref(),
                 }),
             })
     }
@@ -842,14 +880,182 @@ pub(crate) type RenderFrameErrorType<A, F, R> = RenderFrameError<
     <R as RendererSuper>::Error,
 >;
 
+/// Post-processing applied to cursor plane contents after they are filled.
+///
+/// Arguments: premultiplied ARGB8888 pixel data, the row stride in bytes, and the buffer's
+/// width and height in pixels.
+pub type CursorBufferTransformFn = Box<dyn Fn(&mut [u8], u32, (u32, u32)) + Send>;
+
+struct CursorBufferTransform(CursorBufferTransformFn);
+
+/// State of an enabled post-blend encode offload.
 #[derive(Debug)]
-struct CursorState<G: AsFd + 'static> {
+struct PostBlendState {
+    encode: PostBlendEncode,
+    /// The per-element transforms retargeted at the normalized linear intermediate.
+    transforms: HashMap<Id, ScanoutColorTransform>,
+    lut: Arc<OwnedBlob>,
+}
+
+impl Debug for CursorBufferTransform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CursorBufferTransform")
+    }
+}
+
+#[derive(Debug)]
+struct CursorState<G: AsFd + 'static, F: Framebuffer> {
     allocator: GbmAllocator<G>,
     framebuffer_exporter: GbmFramebufferExporter<G>,
     previous_output_transform: Option<Transform>,
     previous_output_scale: Option<Scale<f64>>,
+    buffer_cache: CursorBufferCache<F>,
     #[cfg(feature = "renderer_pixman")]
     pixman_renderer: Option<PixmanRenderer>,
+}
+
+/// Identifies the source pixels of a cursor plane element.
+#[derive(PartialEq)]
+enum CursorContentKey {
+    /// Contents that stay the same for as long as the element id and commit do, e.g. memory
+    /// buffers that are kept around for every image of a cursor theme.
+    Element { id: WeakId, commit: CommitCounter },
+    /// Client cursor surfaces commit a new buffer on every `set_cursor`, even when the image
+    /// is the same as one shown before, so they are identified by their pixels instead.
+    Shm {
+        format: wayland_server::protocol::wl_shm::Format,
+        width: i32,
+        height: i32,
+        stride: i32,
+        data: Vec<u8>,
+    },
+}
+
+impl CursorContentKey {
+    fn new<R: Renderer, E: RenderElement<R>>(renderer: &mut R, element: &E) -> Option<Self> {
+        match element.underlying_storage(renderer)? {
+            UnderlyingStorage::Wayland(buffer) => shm::with_buffer_contents(buffer, |ptr, len, data| {
+                let expected_len = (data.stride * data.height) as usize;
+                if data.offset < 0 || data.offset as usize + expected_len > len {
+                    return None;
+                }
+                let contents =
+                    unsafe { std::slice::from_raw_parts(ptr.offset(data.offset as isize), expected_len) };
+                Some(CursorContentKey::Shm {
+                    format: data.format,
+                    width: data.width,
+                    height: data.height,
+                    stride: data.stride,
+                    data: contents.to_vec(),
+                })
+            })
+            .ok()
+            .flatten(),
+            UnderlyingStorage::Memory(_) => Some(CursorContentKey::Element {
+                id: element.id().downgrade(),
+                commit: element.current_commit(),
+            }),
+        }
+    }
+
+    fn size_bytes(&self) -> usize {
+        match self {
+            CursorContentKey::Element { .. } => 0,
+            CursorContentKey::Shm { data, .. } => data.len(),
+        }
+    }
+}
+
+/// Everything that determines the final contents of a cursor plane buffer.
+#[derive(PartialEq)]
+struct CursorCacheKey {
+    content: CursorContentKey,
+    element_size: Size<i32, Physical>,
+    plane_size: Size<i32, Physical>,
+    src: Rectangle<f64, BufferCoords>,
+    element_transform: Transform,
+    alpha: f32,
+    output_transform: Transform,
+    scale: Scale<f64>,
+    /// Whether the buffer went through the post-blend cursor transform, see
+    /// [`DrmCompositor::set_cursor_buffer_transform_post_blend`].
+    post_blend: bool,
+}
+
+struct CursorCacheEntry<F: Framebuffer> {
+    key: CursorCacheKey,
+    buffer: Arc<GbmBuffer>,
+    fb: CachedDrmFramebuffer<F>,
+    bytes: usize,
+}
+
+/// Recently shown cursor plane buffers, ready to be scanned out again.
+///
+/// Filling a cursor buffer means allocating it, adding a framebuffer, copying or
+/// software-rendering the element and running the cursor buffer transform. Moving the
+/// pointer across regions that switch between a few cursor images (or showing an animated
+/// cursor) repeats that work for the same handful of images, so the finished buffers are
+/// kept and re-attached instead. Entries are never written to after insertion, so sharing
+/// them with the current or pending frame is fine.
+struct CursorBufferCache<F: Framebuffer> {
+    /// Most recently used first.
+    entries: std::collections::VecDeque<CursorCacheEntry<F>>,
+    bytes: usize,
+}
+
+impl<F: Framebuffer> CursorBufferCache<F> {
+    /// Enough for every frame of a 60 frame animated cursor at 256x256.
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            entries: Default::default(),
+            bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: &CursorCacheKey) -> Option<(Arc<GbmBuffer>, CachedDrmFramebuffer<F>)> {
+        let pos = self.entries.iter().position(|entry| entry.key == *key)?;
+        let entry = self.entries.remove(pos).unwrap();
+        let ret = (entry.buffer.clone(), entry.fb.clone());
+        self.entries.push_front(entry);
+        Some(ret)
+    }
+
+    fn insert(&mut self, key: CursorCacheKey, buffer: Arc<GbmBuffer>, fb: CachedDrmFramebuffer<F>) {
+        let bytes = key.content.size_bytes() + (key.plane_size.w * key.plane_size.h * 4) as usize;
+        self.bytes += bytes;
+        self.entries.push_front(CursorCacheEntry {
+            key,
+            buffer,
+            fb,
+            bytes,
+        });
+        while self.bytes > Self::MAX_BYTES && self.entries.len() > 1 {
+            let evicted = self.entries.pop_back().unwrap();
+            self.bytes -= evicted.bytes;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    /// Drops the entries filled with one of the two cursor transforms, keeping the other's.
+    fn clear_mode(&mut self, post_blend: bool) {
+        self.entries.retain(|entry| entry.key.post_blend != post_blend);
+        self.bytes = self.entries.iter().map(|entry| entry.bytes).sum();
+    }
+}
+
+impl<F: Framebuffer> Debug for CursorBufferCache<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CursorBufferCache")
+            .field("entries", &self.entries.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
 }
 
 #[derive(Debug, thiserror::Error, Copy, Clone)]
@@ -944,6 +1150,7 @@ impl From<&PlaneInfo> for PlaneAssignment {
 struct PendingFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
     frame: CompositorFrameState<A, F>,
     user_data: U,
+    presentation_mode: PresentationMode,
 }
 
 impl<A, F, U> std::fmt::Debug for PendingFrame<A, F, U>
@@ -992,6 +1199,7 @@ enum PreparedFrameKind {
 struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
     frame: CompositorFrameState<A, F>,
     kind: PreparedFrameKind,
+    presentation_mode: PresentationMode,
 }
 
 impl<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> PreparedFrame<A, F> {
@@ -1041,6 +1249,16 @@ bitflags::bitflags! {
     }
 }
 
+/// A reference to a frame
+#[derive(Debug)]
+pub struct FrameRef<'a, U> {
+    /// User-data of the frame
+    pub user_data: &'a U,
+
+    /// Presentation mode of this frame
+    pub presentation_mode: PresentationMode,
+}
+
 /// Composite an output using a combination of planes and rendering
 ///
 /// see the [`module docs`](crate::backend::drm::compositor) for more information
@@ -1074,12 +1292,40 @@ where
     swapchain: Swapchain<A>,
 
     cursor_size: Size<i32, Physical>,
-    cursor_state: Option<CursorState<G>>,
+    cursor_state: Option<CursorState<G, <F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
 
     element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
     previous_element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
     opaque_regions: Vec<Rectangle<i32, Physical>>,
     element_opaque_regions_workhouse: Vec<Rectangle<i32, Physical>>,
+
+    plane_color_pipelines: HashMap<plane::Handle, Vec<ColorPipeline>>,
+    element_color_transforms: HashMap<Id, Option<ScanoutColorTransform>>,
+    deny_untransformed_scanout: bool,
+    cursor_buffer_transform: Option<CursorBufferTransform>,
+    /// The cursor transform for frames offloading the encode behind blending.
+    cursor_buffer_transform_post_blend: Option<CursorBufferTransform>,
+    cursor_buffer_transform_dirty: bool,
+    /// Whether the cursor plane of the frame being assigned is filled for the post-blend
+    /// encode offload.
+    cursor_post_blend: bool,
+    resolved_color_pipelines: RefCell<
+        Vec<(
+            plane::Handle,
+            DrmFourcc,
+            ScanoutColorTransform,
+            Option<Arc<ResolvedColorPipeline>>,
+        )>,
+    >,
+    /// The CRTC's `GAMMA_LUT` property and `GAMMA_LUT_SIZE`, if any.
+    gamma_lut_prop: Option<(property::Handle, u32)>,
+    /// The post-blend encode offload, see [`DrmCompositor::use_post_blend_encode`].
+    post_blend: Option<PostBlendState>,
+    /// The offload was disabled, but a frame resetting the gamma LUT has not been committed
+    /// yet; until then the compositor still owns the CRTC gamma LUT.
+    post_blend_draining: bool,
+    /// A bypassed primary plane pipeline that resets the CRTC gamma LUT.
+    post_blend_reset: Option<Arc<ResolvedColorPipeline>>,
 
     debug_flags: DebugFlags,
     span: tracing::Span,
@@ -1235,6 +1481,7 @@ where
                             framebuffer_exporter,
                             previous_output_scale: None,
                             previous_output_transform: None,
+                            buffer_cache: CursorBufferCache::new(),
                             #[cfg(feature = "renderer_pixman")]
                             pixman_renderer,
                         }
@@ -1242,6 +1489,7 @@ where
 
                     let overlay_plane_element_ids = OverlayPlaneElementIds::from_planes(&planes);
                     let current_frame = FrameState::from_planes(surface.plane(), &planes);
+                    let plane_color_pipelines = discover_plane_color_pipelines(&surface, &planes);
 
                     let drm_renderer = DrmCompositor {
                         primary_plane_element_id: Id::new(),
@@ -1266,6 +1514,18 @@ where
                         previous_element_states: IndexMap::new(),
                         opaque_regions: Vec::new(),
                         element_opaque_regions_workhouse: Vec::new(),
+                        plane_color_pipelines,
+                        element_color_transforms: HashMap::new(),
+                        deny_untransformed_scanout: false,
+                        cursor_buffer_transform: None,
+                        cursor_buffer_transform_post_blend: None,
+                        cursor_buffer_transform_dirty: false,
+                        cursor_post_blend: false,
+                        resolved_color_pipelines: RefCell::new(Vec::new()),
+                        gamma_lut_prop: None,
+                        post_blend: None,
+                        post_blend_draining: false,
+                        post_blend_reset: None,
                         supports_fencing,
                         debug_flags: DebugFlags::empty(),
                         span,
@@ -1417,6 +1677,7 @@ where
                 framebuffer_exporter,
                 previous_output_scale: None,
                 previous_output_transform: None,
+                buffer_cache: CursorBufferCache::new(),
                 #[cfg(feature = "renderer_pixman")]
                 pixman_renderer,
             }
@@ -1424,6 +1685,7 @@ where
 
         let overlay_plane_element_ids = OverlayPlaneElementIds::from_planes(&planes);
         let current_frame = FrameState::from_planes(surface.plane(), &planes);
+        let plane_color_pipelines = discover_plane_color_pipelines(&surface, &planes);
 
         let drm_renderer = DrmCompositor {
             primary_plane_element_id: Id::new(),
@@ -1448,6 +1710,18 @@ where
             previous_element_states: IndexMap::new(),
             opaque_regions: Vec::new(),
             element_opaque_regions_workhouse: Vec::new(),
+            plane_color_pipelines,
+            element_color_transforms: HashMap::new(),
+            deny_untransformed_scanout: false,
+            cursor_buffer_transform: None,
+            cursor_buffer_transform_post_blend: None,
+            cursor_buffer_transform_dirty: false,
+            cursor_post_blend: false,
+            resolved_color_pipelines: RefCell::new(Vec::new()),
+            gamma_lut_prop: None,
+            post_blend: None,
+            post_blend_draining: false,
+            post_blend_reset: None,
             supports_fencing,
             debug_flags: DebugFlags::empty(),
             span,
@@ -1569,10 +1843,18 @@ where
                 damage_clips: None,
                 plane_claim,
                 sync: None,
+                color_pipeline: None,
             }),
         };
 
-        match current_frame_state.test_state(drm, supports_fencing, drm.plane(), plane_state, true) {
+        match current_frame_state.test_state(
+            drm,
+            supports_fencing,
+            drm.plane(),
+            plane_state,
+            true,
+            PresentationMode::VSync,
+        ) {
             Ok(_) => Ok((swapchain, use_opaque)),
             Err(err) => {
                 warn!(
@@ -1689,6 +1971,7 @@ where
         elements: &'a [E],
         clear_color: impl Into<Color32F>,
         frame_flags: FrameFlags,
+        presentation_mode: PresentationMode,
     ) -> Result<RenderFrameResult<'a, A::Buffer, F::Framebuffer, E>, RenderFrameErrorType<A, F, R>>
     where
         E: RenderElement<R>,
@@ -1835,6 +2118,7 @@ where
                 damage_clips: None,
                 plane_claim,
                 sync: None,
+                color_pipeline: self.with_post_blend_reset(None),
             }),
         };
 
@@ -1964,6 +2248,39 @@ where
         }
         self.element_opaque_regions_workhouse = element_opaque_regions_workhouse;
 
+        // The CRTC gamma LUT of the post-blend encode offload applies to the cursor plane too, so
+        // the cursor has to be filled for it before we know whether the primary plane will
+        // actually offload. Decide up front whether this frame is a candidate: the bottom
+        // element covers the output and needs the offload, with at most a cursor above it.
+        // If the primary plane ends up not offloading, the cursor is filled again below.
+        self.cursor_post_blend = self.cursor_buffer_transform_post_blend.is_some()
+            && frame_flags.intersects(
+                FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
+            )
+            && match output_elements.as_slice() {
+                [(bottom, geometry, _, _)] | [(_, _, _, _), (bottom, geometry, _, _)] => {
+                    (output_elements.len() == 1 || output_elements[0].0.kind() == Kind::Cursor)
+                        && geometry.contains_rect(output_geometry)
+                        && self
+                            .post_blend
+                            .as_ref()
+                            .is_some_and(|state| state.transforms.contains_key(bottom.id()))
+                        && bottom
+                            .underlying_storage(renderer)
+                            .and_then(|storage| match storage {
+                                UnderlyingStorage::Wayland(buffer) => {
+                                    get_dmabuf(buffer).ok().map(|dmabuf| dmabuf.format().code)
+                                }
+                                UnderlyingStorage::Memory(_) => None,
+                            })
+                            .is_some_and(|format| {
+                                self.scanout_color_pipeline(bottom.id(), self.surface.plane(), format)
+                                    .is_err()
+                            })
+                }
+                _ => false,
+            };
+
         // This will hold the element that has been selected for direct scan-out on
         // the primary plane if any
         let mut primary_plane_scanout_element: Option<&'a E> = None;
@@ -2026,6 +2343,7 @@ where
                 output_geometry,
                 try_assign_primary_plane,
                 frame_flags,
+                presentation_mode,
             ) {
                 Ok(direct_scan_out_plane) => {
                     match direct_scan_out_plane.type_ {
@@ -2037,8 +2355,17 @@ where
                     }
 
                     if let Some(state) = render_element_states.states.get_mut(element_id) {
-                        state.presentation_state = RenderElementPresentationState::ZeroCopy;
+                        state.presentation_state = if presentation_mode == PresentationMode::Async {
+                            RenderElementPresentationState::Async
+                        } else {
+                            RenderElementPresentationState::ZeroCopy
+                        };
                         state.visible_area += element_visible_area;
+                    } else if presentation_mode == PresentationMode::Async {
+                        render_element_states.states.insert(
+                            element_id.clone(),
+                            RenderElementState::zero_copy_async(*element_visible_area),
+                        );
                     } else {
                         render_element_states.states.insert(
                             element_id.clone(),
@@ -2080,17 +2407,15 @@ where
         // If not do a single atomic commit test and when that fails render everything that failed
         // the test on the primary plane. This will also automatically correct any mistake we made
         // during plane assignment and start the full test cycle on the next frame.
-        if next_frame_state
-            .test_state_complete(
-                previous_state,
-                &self.surface,
-                self.supports_fencing,
-                false,
-                allow_partial_update,
-            )
-            .is_err()
-        {
-            trace!("atomic test failed for frame, resetting frame");
+        if let Err(err) = next_frame_state.test_state_complete(
+            previous_state,
+            &self.surface,
+            self.supports_fencing,
+            false,
+            allow_partial_update,
+            presentation_mode,
+        ) {
+            debug!(?err, "atomic test failed for frame, resetting frame");
 
             let mut removed_overlay_elements: Vec<(usize, &E)> = Vec::with_capacity(
                 next_frame_state
@@ -2161,6 +2486,61 @@ where
                 self.overlay_plane_element_ids.remove_plane(handle);
             }
         }
+
+        // A cursor filled for the post-blend encode offload is only correct if the primary plane
+        // offloads; otherwise fill it again for the output's signal, or composite it.
+        if self.cursor_post_blend {
+            self.cursor_post_blend = false;
+            let primary_offloads = next_frame_state
+                .plane_state(self.surface.plane())
+                .and_then(|state| state.config.as_ref())
+                .and_then(|config| config.color_pipeline.as_ref())
+                .and_then(|pipeline| pipeline.post_blend())
+                == Some(true);
+            let cursor_plane = self
+                .planes
+                .cursor
+                .iter()
+                .map(|info| info.handle)
+                .find(|handle| next_frame_state.is_assigned(*handle));
+            if let (false, Some(handle), Some(element)) =
+                (primary_offloads, cursor_plane, cursor_plane_element)
+            {
+                trace!("primary plane did not offload the encode, re-filling the cursor plane");
+                let state = next_frame_state.plane_state_mut(handle).unwrap();
+                let z_index = state.element_state.take().map(|s| s.z_index).unwrap_or_default();
+                state.config = None;
+                state.skip = false;
+                state.needs_test = false;
+
+                let reassigned = self.try_assign_cursor_plane(
+                    renderer,
+                    element,
+                    z_index,
+                    element.geometry(output_scale),
+                    output_scale,
+                    &mut next_frame_state,
+                    output_transform,
+                    output_geometry,
+                    frame_flags,
+                    presentation_mode,
+                );
+                if reassigned.is_none() {
+                    // The primary plane isn't scanning anything out (that is what the offload
+                    // was for), so the cursor can be composited into its buffer.
+                    cursor_plane_element = None;
+                    render_element_states.states.remove(element.id());
+                    primary_plane_elements.insert(0, element);
+                }
+            }
+        }
+
+        // Re-borrow, re-filling the cursor plane above needed `self` mutably.
+        let previous_state = self
+            .pending_frame
+            .as_ref()
+            .map(|pending| &pending.frame)
+            .unwrap_or(&self.current_frame);
 
         let render = next_frame_state
             .plane_buffer(self.surface.plane())
@@ -2393,6 +2773,48 @@ where
             }
         }
 
+        // In case we want to do an async page flip make sure
+        // that we at least now that it won't fail.
+        let presentation_mode = if presentation_mode == PresentationMode::Async
+            && next_frame_state.is_fully_compatible(previous_state)
+        {
+            let async_page_flip_might_supported =
+                next_frame_state.planes.iter().all(|(plane_handle, state)| {
+                    let Some(buffer) = state.buffer() else {
+                        return true;
+                    };
+
+                    let Some(plane_info) = self
+                        .planes
+                        .primary
+                        .iter()
+                        .find(|plane| plane.handle == *plane_handle)
+                        .or_else(|| {
+                            self.planes
+                                .overlay
+                                .iter()
+                                .find(|plane| plane.handle == *plane_handle)
+                        })
+                    else {
+                        return false;
+                    };
+
+                    let Some(async_formats) = plane_info.formats_async.as_ref() else {
+                        return true;
+                    };
+
+                    async_formats.contains(&buffer.format())
+                });
+
+            if async_page_flip_might_supported {
+                presentation_mode
+            } else {
+                PresentationMode::VSync
+            }
+        } else {
+            PresentationMode::VSync
+        };
+
         let next_frame = PreparedFrame {
             kind: if allow_partial_update {
                 PreparedFrameKind::Partial
@@ -2400,6 +2822,7 @@ where
                 PreparedFrameKind::Full
             },
             frame: next_frame_state,
+            presentation_mode,
         };
         let frame_reference: RenderFrameResult<'a, A::Buffer, F::Framebuffer, E> = RenderFrameResult {
             is_empty: next_frame.is_empty(),
@@ -2471,6 +2894,34 @@ where
         Ok(())
     }
 
+    /// Takes all synchronization points from the frame prepared by the last
+    /// [`render_frame`](DrmCompositor::render_frame) call.
+    ///
+    /// After calling this function, the next [`queue_frame`](DrmCompositor::queue_frame)
+    /// will submit the prepared frame without any input fences. The caller must wait for every
+    /// returned synchronization point before queueing the frame. This is useful for drivers where
+    /// KMS input fences are unreliable, while still allowing the waits to be integrated into an
+    /// asynchronous event loop.
+    #[must_use = "all returned synchronization points must be awaited before queueing the frame"]
+    pub fn take_pending_frame_sync_points(&mut self) -> Vec<SyncPoint> {
+        let Some(frame) = self.next_frame.as_mut() else {
+            return Vec::new();
+        };
+
+        frame
+            .frame
+            .planes
+            .iter_mut()
+            .filter_map(|(_, state)| {
+                state
+                    .config
+                    .as_mut()
+                    .and_then(|config| config.sync.take())
+                    .map(|(sync, _)| sync)
+            })
+            .collect()
+    }
+
     /// Commits the current frame for scan-out.
     ///
     /// If `render_frame` has not been called prior to this function or returned no damage
@@ -2509,7 +2960,8 @@ where
 
         let flip = prepared_frame
             .frame
-            .commit(&self.surface, self.supports_fencing, false, false);
+            .commit(&self.surface, self.supports_fencing, false)
+            .map(|_| PresentationMode::VSync);
 
         let res = self.handle_flip(&prepared_frame, flip);
 
@@ -2517,9 +2969,10 @@ where
             self.queued_frame = None;
             self.pending_frame = None;
             self.current_frame = prepared_frame.frame;
+            self.update_post_blend_draining();
         }
 
-        res
+        res.map(|_| ())
     }
 
     /// Re-evaluates the current state of the crtc and forces calls to [`render_frame`](DrmCompositor::render_frame)
@@ -2538,7 +2991,7 @@ where
     }
 
     #[profiling::function]
-    fn submit(&mut self) -> FrameResult<(), A, F> {
+    fn submit(&mut self) -> FrameResult<PresentationMode, A, F> {
         let QueuedFrame {
             mut prepared_frame,
             user_data,
@@ -2548,19 +3001,78 @@ where
         let flip = if self.surface.commit_pending() {
             prepared_frame
                 .frame
-                .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
+                .commit(&self.surface, self.supports_fencing, allow_partial_update)
+                .map(|_| PresentationMode::VSync)
         } else {
-            prepared_frame
+            let previous_state = self
+                .pending_frame
+                .as_ref()
+                .map(|f| &f.frame)
+                .unwrap_or(&self.current_frame);
+
+            let is_fully_compatible = prepared_frame.frame.is_fully_compatible(previous_state);
+
+            // If the properties of the plane did not change we can expect the async flip state to
+            // also stay unchanged. So in case it failed previously we can skip trying again.
+            if is_fully_compatible {
+                prepared_frame.frame.async_flip_failed = previous_state.async_flip_failed;
+            }
+
+            let mut flip_flags = PageFlipFlags::EVENT;
+
+            // As already noted async page flips are only allowed when only the primary plane
+            // changed in a compatible way. We also want to skip it in case we already tried
+            // and failed. An async page flip can for example also fail for certain modifiers,
+            // for example on intel compressed formats might not be allowed.
+            if prepared_frame.presentation_mode == PresentationMode::Async
+                && is_fully_compatible
+                && allow_partial_update
+                && !prepared_frame.frame.async_flip_failed
+            {
+                flip_flags |= PageFlipFlags::ASYNC;
+            }
+
+            let flip = prepared_frame
                 .frame
-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
+                .page_flip(
+                    &self.surface,
+                    self.supports_fencing,
+                    allow_partial_update,
+                    flip_flags,
+                )
+                .map(|_| {
+                    if flip_flags.contains(PageFlipFlags::ASYNC) {
+                        PresentationMode::Async
+                    } else {
+                        PresentationMode::VSync
+                    }
+                });
+
+            // If an async page flip fails we retry without async and note
+            // that it failed to not try again until the plane properties change.
+            if flip.is_err() && flip_flags.contains(PageFlipFlags::ASYNC) {
+                prepared_frame.frame.async_flip_failed = true;
+                prepared_frame
+                    .frame
+                    .page_flip(
+                        &self.surface,
+                        self.supports_fencing,
+                        allow_partial_update,
+                        PageFlipFlags::EVENT,
+                    )
+                    .map(|_| PresentationMode::VSync)
+            } else {
+                flip
+            }
         };
 
         let res = self.handle_flip(&prepared_frame, flip);
 
-        if res.is_ok() {
+        if let Ok(presentation_mode) = res {
             self.pending_frame = Some(PendingFrame {
                 frame: prepared_frame.frame,
                 user_data,
+                presentation_mode,
             });
         }
 
@@ -2570,8 +3082,8 @@ where
     fn handle_flip(
         &mut self,
         prepared_frame: &PreparedFrame<A, F>,
-        flip: Result<(), crate::backend::drm::error::Error>,
-    ) -> FrameResult<(), A, F> {
+        flip: Result<PresentationMode, crate::backend::drm::error::Error>,
+    ) -> FrameResult<PresentationMode, A, F> {
         match flip {
             Ok(_) => {
                 if prepared_frame.kind == PreparedFrameKind::Full {
@@ -2609,27 +3121,51 @@ where
         flip.map_err(FrameError::DrmError)
     }
 
+    /// Access the currently pending frame without submitting it
+    pub fn pending_frame(&self) -> Option<FrameRef<'_, U>> {
+        self.pending_frame.as_ref().map(|frame| FrameRef {
+            user_data: &frame.user_data,
+            presentation_mode: frame.presentation_mode,
+        })
+    }
+
+    /// Access the currently queued frame
+    pub fn queued_frame(&self) -> Option<FrameRef<'_, U>> {
+        self.queued_frame.as_ref().map(|frame| FrameRef {
+            user_data: &frame.user_data,
+            presentation_mode: frame.prepared_frame.presentation_mode,
+        })
+    }
+
     /// Marks the current frame as submitted.
     ///
     /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`](super::DrmDevice)
     /// was received after calling [`DrmCompositor::queue_frame`] on this surface.
     /// Otherwise the underlying swapchain will run out of buffers eventually.
     #[profiling::function]
-    pub fn frame_submitted(&mut self) -> FrameResult<Option<U>, A, F> {
-        if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
-            std::mem::swap(&mut frame, &mut self.current_frame);
-            if self.queued_frame.is_some() {
-                self.submit()?;
-            }
-            Ok(Some(user_data))
-        } else {
-            Ok(None)
+    pub fn frame_submitted(&mut self) -> FrameResult<U, A, F> {
+        let Some(PendingFrame {
+            mut frame, user_data, ..
+        }) = self.pending_frame.take()
+        else {
+            return Err(FrameError::EmptyFrame);
+        };
+
+        std::mem::swap(&mut frame, &mut self.current_frame);
+        self.update_post_blend_draining();
+        if self.queued_frame.is_some() {
+            self.submit()?;
         }
+
+        Ok(user_data)
     }
 
     /// Reset the underlying buffers
     pub fn reset_buffers(&mut self) {
         self.swapchain.reset_buffers();
+        if let Some(cursor_state) = self.cursor_state.as_mut() {
+            cursor_state.buffer_cache.clear();
+        }
     }
 
     /// Reset the age for all buffers.
@@ -2745,6 +3281,384 @@ where
         self.surface.use_vrr(vrr).map_err(FrameError::DrmError)
     }
 
+    /// Returns the colorspaces supported by the given connector's `Colorspace` property.
+    ///
+    /// See [`DrmSurface::supported_colorspaces`] for more details.
+    pub fn supported_colorspaces(&self, conn: connector::Handle) -> FrameResult<Vec<Colorspace>, A, F> {
+        self.surface
+            .supported_colorspaces(conn)
+            .map_err(FrameError::DrmError)
+    }
+
+    /// Returns whether the given connector supports the `HDR_OUTPUT_METADATA` property.
+    ///
+    /// See [`DrmSurface::hdr_metadata_supported`] for more details.
+    pub fn hdr_metadata_supported(&self, conn: connector::Handle) -> FrameResult<bool, A, F> {
+        self.surface
+            .hdr_metadata_supported(conn)
+            .map_err(FrameError::DrmError)
+    }
+
+    /// Returns the color pipelines advertised on the given plane.
+    ///
+    /// See [`DrmSurface::plane_color_pipelines`] for more details.
+    pub fn plane_color_pipelines(&self, plane: plane::Handle) -> FrameResult<Vec<ColorPipeline>, A, F> {
+        self.surface
+            .plane_color_pipelines(plane)
+            .map_err(FrameError::DrmError)
+    }
+
+    /// Sets the per-element color transforms used for direct scan-out on subsequent frames.
+    ///
+    /// An element listed here is only assigned to a plane whose color pipeline can express its
+    /// transform; the pipeline is programmed as part of the same atomic commit that scans the
+    /// element out. Elements whose transform no plane can express are rendered instead, where
+    /// the renderer is responsible for the equivalent color conversion. Listing an element
+    /// with `Some(ScanoutColorTransform::IDENTITY)` marks it as matching the output's signal
+    /// (scan-out with the pipeline bypassed). Listing an element with `None` excludes it from
+    /// direct scan-out entirely: its conversion cannot be expressed by a plane color pipeline
+    /// at all (e.g. it requires tone mapping), so it must always go through the renderer.
+    ///
+    /// `deny_unlisted` controls elements *not* in the map: `false` scans them out unconverted,
+    /// `true` excludes them from direct scan-out entirely. Set it on outputs whose signal
+    /// differs from the natural encoding of elements (e.g. an HDR output compositing SDR
+    /// content), so that elements without a known transform can never reach a plane raw.
+    ///
+    /// The state persists across frames; call with an empty map and `false` to restore the
+    /// default behavior.
+    #[allow(clippy::mutable_key_type)] // Id's Eq/Hash are stable.
+    pub fn use_color_transforms(
+        &mut self,
+        transforms: HashMap<Id, Option<ScanoutColorTransform>>,
+        deny_unlisted: bool,
+    ) {
+        if self.element_color_transforms == transforms && self.deny_untransformed_scanout == deny_unlisted {
+            return;
+        }
+        self.element_color_transforms = transforms;
+        self.deny_untransformed_scanout = deny_unlisted;
+        self.forget_failed_planes();
+    }
+
+    /// Sets a post-processing transform for cursor plane contents.
+    ///
+    /// Cursor plane contents bypass the renderer entirely (they are copied or
+    /// software-rendered into the cursor buffer), so on outputs whose signal differs from
+    /// plain sRGB the cursor pixels must be converted on the CPU; the transform runs over the
+    /// premultiplied ARGB8888 buffer every time the cursor is (re-)drawn. `None` restores the
+    /// pass-through behavior.
+    ///
+    /// Setting a transform always re-renders the cursor plane on the next frame, so only call
+    /// this when the transform actually changes.
+    pub fn set_cursor_buffer_transform(&mut self, transform: Option<CursorBufferTransformFn>) {
+        self.cursor_buffer_transform = transform.map(CursorBufferTransform);
+        self.cursor_buffer_transform_dirty = true;
+        if let Some(cursor_state) = self.cursor_state.as_mut() {
+            cursor_state.buffer_cache.clear_mode(false);
+        }
+    }
+
+    /// Sets the transform for cursor plane contents on frames that offload the encode behind
+    /// blending (see [`use_post_blend_encode`](Self::use_post_blend_encode)).
+    ///
+    /// The CRTC gamma LUT applies to the cursor plane too, so on those frames the cursor must
+    /// be converted to the same normalized linear light as the scanned out element instead of
+    /// the output's signal. Without this transform the offload is only used while no cursor
+    /// is on the cursor plane.
+    ///
+    /// Buffers filled with either transform are cached separately, so frames switching
+    /// between the offload and regular scanout reuse them. Only call this when the transform
+    /// actually changes.
+    pub fn set_cursor_buffer_transform_post_blend(&mut self, transform: Option<CursorBufferTransformFn>) {
+        self.cursor_buffer_transform_post_blend = transform.map(CursorBufferTransform);
+        self.cursor_buffer_transform_dirty = true;
+        if let Some(cursor_state) = self.cursor_state.as_mut() {
+            cursor_state.buffer_cache.clear_mode(true);
+        }
+    }
+
+    /// The pipeline configuration required to scan out the given element on the given plane:
+    /// `Ok(None)` scans out with the pipeline bypassed, `Ok(Some(_))` programs the resolved
+    /// pipeline, `Err(())` means the element must not be scanned out on this plane.
+    fn scanout_color_pipeline(
+        &self,
+        element_id: &Id,
+        plane: plane::Handle,
+        format: DrmFourcc,
+    ) -> Result<Option<Arc<ResolvedColorPipeline>>, ()> {
+        let transform = match self.element_color_transforms.get(element_id) {
+            // Listed with no expressible transform: the element must always be composited.
+            Some(None) => return Err(()),
+            Some(Some(transform)) => *transform,
+            None if self.deny_untransformed_scanout => return Err(()),
+            None => return Ok(None),
+        };
+        if transform.is_identity() {
+            return Ok(None);
+        }
+        self.resolve_color_transform(plane, format, transform)
+            .map(Some)
+            .ok_or(())
+    }
+
+    /// Resolves a non-identity transform against the pipelines of `plane` for framebuffers of
+    /// `format`, caching the result.
+    fn resolve_color_transform(
+        &self,
+        plane: plane::Handle,
+        format: DrmFourcc,
+        transform: ScanoutColorTransform,
+    ) -> Option<Arc<ResolvedColorPipeline>> {
+        let mut cache = self.resolved_color_pipelines.borrow_mut();
+        if let Some((_, _, _, resolved)) = cache.iter().find(|(handle, cached_format, cached, _)| {
+            *handle == plane && *cached_format == format && *cached == transform
+        }) {
+            return resolved.clone();
+        }
+
+        let resolved = self
+            .plane_color_pipelines
+            .get(&plane)
+            .into_iter()
+            .flatten()
+            .find_map(|pipeline| transform.resolve(self.surface.device_fd(), pipeline, format))
+            .map(Arc::new);
+        if resolved.is_none() {
+            let pipelines = self.plane_color_pipelines.get(&plane).map_or(0, Vec::len);
+            debug!(
+                ?plane,
+                pipelines,
+                ?format,
+                ?transform,
+                "no color pipeline can express the scanout transform, denying scan-out"
+            );
+        }
+        if cache.len() >= RESOLVED_COLOR_PIPELINE_CACHE_SIZE {
+            cache.remove(0);
+        }
+        cache.push((plane, format, transform, resolved.clone()));
+        resolved
+    }
+
+    /// Enables moving the encode of a single scanned out element behind blending, onto the
+    /// CRTC's `GAMMA_LUT`, see [`PostBlendEncode`].
+    ///
+    /// This is for plane color pipelines that always end in linear light (nvidia's), which
+    /// cannot express a transform with an encode stage. When an element listed in
+    /// [`use_color_transforms`](Self::use_color_transforms) can't be scanned out on the
+    /// primary plane with its transform, and nothing else is on any other plane, it is
+    /// scanned out with its entry in `transforms` instead: the same conversion without the
+    /// encode, and normalized to [`PostBlendEncode::linear_max`]. The gamma LUT is set in the
+    /// same atomic commit.
+    ///
+    /// While enabled (and after disabling, until a frame without the offload has been
+    /// committed), the compositor owns the CRTC gamma LUT: every primary plane commit resets it
+    /// unless it carries the offload, so it must not be changed by other means. Check
+    /// [`post_blend_encode_owns_gamma`](Self::post_blend_encode_owns_gamma) before doing so.
+    ///
+    /// Returns whether the offload is enabled; it is not supported without a `GAMMA_LUT`, or
+    /// without color pipelines on the primary plane.
+    #[allow(clippy::mutable_key_type)] // Id's Eq/Hash are stable.
+    pub fn use_post_blend_encode(
+        &mut self,
+        encode: Option<PostBlendEncode>,
+        transforms: HashMap<Id, ScanoutColorTransform>,
+    ) -> bool {
+        let Some(encode) = encode else {
+            if self.post_blend.take().is_some() {
+                self.post_blend_draining = true;
+                self.forget_failed_planes();
+            }
+            return false;
+        };
+
+        if let Some(state) = self.post_blend.as_mut() {
+            if state.encode == encode {
+                if state.transforms != transforms {
+                    state.transforms = transforms;
+                    self.forget_failed_planes();
+                }
+                return true;
+            }
+        }
+
+        if !self.plane_color_pipelines.contains_key(&self.surface.plane()) {
+            return false;
+        }
+        if self.gamma_lut_prop.is_none() {
+            self.gamma_lut_prop = self.query_gamma_lut_prop();
+        }
+        let Some((gamma_lut_prop, size)) = self.gamma_lut_prop else {
+            return false;
+        };
+        let Some(lut) = encode.create_gamma_lut(self.surface.device_fd(), size) else {
+            warn!("failed to create the post-blend encode gamma LUT");
+            return false;
+        };
+        if self.post_blend_reset.is_none() {
+            self.post_blend_reset = Some(Arc::new(ResolvedColorPipeline::with_gamma_lut(
+                None,
+                self.surface.crtc().into(),
+                gamma_lut_prop,
+                None,
+            )));
+        }
+
+        self.post_blend = Some(PostBlendState {
+            encode,
+            transforms,
+            lut,
+        });
+        self.post_blend_draining = false;
+        self.forget_failed_planes();
+        true
+    }
+
+    /// Whether the compositor currently owns the CRTC gamma LUT because of the post-blend
+    /// encode offload (enabled, or disabled but not drained yet).
+    pub fn post_blend_encode_owns_gamma(&self) -> bool {
+        self.post_blend.is_some() || self.post_blend_draining
+    }
+
+    fn query_gamma_lut_prop(&self) -> Option<(property::Handle, u32)> {
+        let crtc = self.surface.crtc();
+        let props = self.surface.get_properties(crtc).ok()?;
+        let (handles, values) = props.as_props_and_values();
+        let mut lut = None;
+        let mut size = None;
+        for (handle, value) in handles.iter().zip(values) {
+            let Ok(info) = self.surface.get_property(*handle) else {
+                continue;
+            };
+            match info.name().to_str() {
+                Ok("GAMMA_LUT") => lut = Some(*handle),
+                Ok("GAMMA_LUT_SIZE") => size = u32::try_from(*value).ok(),
+                _ => {}
+            }
+        }
+        Some((lut?, size?))
+    }
+
+    /// Previously recorded scan-out failures may have been transform-related; forget them so
+    /// planes are re-tested.
+    fn forget_failed_planes(&mut self) {
+        for state in self
+            .element_states
+            .values_mut()
+            .chain(self.previous_element_states.values_mut())
+        {
+            for instance in &mut state.instances {
+                instance.failed_planes = Default::default();
+            }
+        }
+    }
+
+    /// Adds the CRTC gamma LUT reset to a primary plane pipeline while the compositor owns the
+    /// gamma LUT.
+    fn with_post_blend_reset(
+        &self,
+        pipeline: Option<Arc<ResolvedColorPipeline>>,
+    ) -> Option<Arc<ResolvedColorPipeline>> {
+        if !self.post_blend_encode_owns_gamma() {
+            return pipeline;
+        }
+        let (Some((gamma_lut_prop, _)), Some(reset)) = (self.gamma_lut_prop, &self.post_blend_reset) else {
+            return pipeline;
+        };
+        match pipeline {
+            None => Some(reset.clone()),
+            Some(pipeline) => Some(Arc::new(ResolvedColorPipeline::with_gamma_lut(
+                Some(&pipeline),
+                self.surface.crtc().into(),
+                gamma_lut_prop,
+                None,
+            ))),
+        }
+    }
+
+    /// The primary plane pipeline scanning out `element_id` with its encode offloaded behind
+    /// blending, if the offload applies to this element and frame.
+    fn post_blend_offload_pipeline(
+        &self,
+        element_id: &Id,
+        format: DrmFourcc,
+        frame_state: &CompositorFrameState<A, F>,
+    ) -> Option<Arc<ResolvedColorPipeline>> {
+        let state = self.post_blend.as_ref()?;
+        let (gamma_lut_prop, _) = self.gamma_lut_prop?;
+        let primary = self.surface.plane();
+        // The gamma LUT applies to the whole output, so nothing else may be visible, except a
+        // cursor that was filled for the offload.
+        if frame_state.planes.iter().any(|(handle, plane_state)| {
+            let post_blend_cursor = self.planes.cursor.iter().any(|info| info.handle == *handle)
+                && plane_state
+                    .element_state
+                    .as_ref()
+                    .is_some_and(|state| state.cursor_post_blend);
+            *handle != primary && plane_state.config.is_some() && !post_blend_cursor
+        }) {
+            return None;
+        }
+        let transform = *state.transforms.get(element_id)?;
+        let base = if transform.is_identity() {
+            None
+        } else {
+            Some(self.resolve_color_transform(primary, format, transform)?)
+        };
+        Some(Arc::new(ResolvedColorPipeline::with_gamma_lut(
+            base.as_deref(),
+            self.surface.crtc().into(),
+            gamma_lut_prop,
+            Some(&state.lut),
+        )))
+    }
+
+    /// Ends draining once a frame resetting the gamma LUT has been committed.
+    fn update_post_blend_draining(&mut self) {
+        if !self.post_blend_draining || self.post_blend.is_some() {
+            return;
+        }
+        let reset = self
+            .current_frame
+            .plane_state(self.surface.plane())
+            .and_then(|state| state.config.as_ref())
+            .and_then(|config| config.color_pipeline.as_ref())
+            .and_then(|pipeline| pipeline.post_blend())
+            == Some(false);
+        if reset {
+            self.post_blend_draining = false;
+        }
+    }
+
+    /// Returns the valid range of the given connector's `max bpc` property, if any.
+    ///
+    /// See [`DrmSurface::max_bpc_range`] for more details.
+    pub fn max_bpc_range(&self, conn: connector::Handle) -> FrameResult<Option<RangeInclusive<u32>>, A, F> {
+        self.surface.max_bpc_range(conn).map_err(FrameError::DrmError)
+    }
+
+    /// Returns the [`ConnectorColorState`] to be used after the next commit.
+    pub fn pending_color_state(&self) -> ConnectorColorState {
+        self.surface.pending_color_state()
+    }
+
+    /// Returns the currently active [`ConnectorColorState`].
+    pub fn current_color_state(&self) -> ConnectorColorState {
+        self.surface.current_color_state()
+    }
+
+    /// Stages a new [`ConnectorColorState`] (colorspace, HDR metadata, max bpc) to be applied
+    /// with the next queued frame.
+    ///
+    /// A changed color state upgrades the next frame submission to a full atomic modeset
+    /// commit, so the connector color properties are applied in a *single* atomic commit
+    /// together with the mode, CRTC and plane state.
+    ///
+    /// See [`DrmSurface::use_color_state`] for more details.
+    pub fn use_color_state(&mut self, state: ConnectorColorState) -> FrameResult<(), A, F> {
+        self.surface.use_color_state(state).map_err(FrameError::DrmError)
+    }
+
     /// Set the [`DebugFlags`] to use
     ///
     /// Note: This will reset the primary plane swapchain if
@@ -2829,6 +3743,7 @@ where
         output_geometry: Rectangle<i32, Physical>,
         try_assign_primary_plane: bool,
         frame_flags: FrameFlags,
+        presentation_mode: PresentationMode,
     ) -> Result<PlaneAssignment, Option<RenderingReason>>
     where
         R: Renderer + Bind<Dmabuf>,
@@ -2860,6 +3775,7 @@ where
                 output_transform,
                 output_geometry,
                 frame_flags,
+                presentation_mode,
             ) {
                 Ok(plane) => {
                     trace!(
@@ -2883,6 +3799,7 @@ where
             output_transform,
             output_geometry,
             frame_flags,
+            presentation_mode,
         ) {
             trace!("assigned element {:?} to cursor {:?}", element.id(), plane.handle);
             return Ok(plane);
@@ -2901,6 +3818,7 @@ where
             output_transform,
             output_geometry,
             frame_flags,
+            presentation_mode,
         ) {
             Ok(plane) => {
                 trace!(
@@ -2931,6 +3849,7 @@ where
         output_transform: Transform,
         output_geometry: Rectangle<i32, Physical>,
         frame_flags: FrameFlags,
+        presentation_mode: PresentationMode,
     ) -> Result<PlaneAssignment, Option<RenderingReason>>
     where
         R: Renderer,
@@ -2998,7 +3917,14 @@ where
         }
 
         if element_config.failed_planes.primary {
-            return Err(Some(RenderingReason::ScanoutFailed));
+            // Note: This might not be completely correct, but it is easier than remembering
+            // why it failed. But it should not be wrong either, so...
+            let rendering_reason = if presentation_mode == PresentationMode::Async {
+                RenderingReason::AsyncScanoutFailed
+            } else {
+                RenderingReason::ScanoutFailed
+            };
+            return Err(Some(rendering_reason));
         }
 
         let res = self.try_assign_plane(
@@ -3007,9 +3933,10 @@ where
             self.surface.plane_info(),
             scale,
             frame_state,
+            presentation_mode,
         );
 
-        if let Err(Some(RenderingReason::ScanoutFailed)) = res {
+        if res.is_err() {
             element_config.failed_planes.primary = true;
         }
 
@@ -3030,6 +3957,7 @@ where
         output_transform: Transform,
         output_geometry: Rectangle<i32, Physical>,
         frame_flags: FrameFlags,
+        presentation_mode: PresentationMode,
     ) -> Option<PlaneAssignment>
     where
         R: Renderer,
@@ -3048,6 +3976,14 @@ where
         if element.kind() != Kind::Cursor {
             trace!(
                 "skipping element {:?} on cursor plane(s), element kind not cursor",
+                element.id(),
+            );
+            return None;
+        }
+
+        if presentation_mode == PresentationMode::Async {
+            trace!(
+                "skipping element {:?} on cursor plane(s), async presentation not supported",
                 element.id(),
             );
             return None;
@@ -3149,10 +4085,12 @@ where
 
         // if the output transform or scale change we have to (re-)render the cursor plane,
         // also if the element changed or reports damage we have to render it
-        let render = cursor_state
-            .previous_output_transform
-            .map(|t| t != output_transform)
-            .unwrap_or(true)
+        let render = self.cursor_buffer_transform_dirty
+            || previous_element_state.is_some_and(|state| state.cursor_post_blend != self.cursor_post_blend)
+            || cursor_state
+                .previous_output_transform
+                .map(|t| t != output_transform)
+                .unwrap_or(true)
             || cursor_state
                 .previous_output_scale
                 .map(|s| s != scale)
@@ -3218,157 +4156,216 @@ where
             plane_info.handle
         );
 
-        // if we fail to create a buffer we can just return false and
-        // force the cursor to be rendered on the primary plane
-        let mut cursor_buffer = match cursor_state.allocator.create_buffer(
-            cursor_plane_size.w as u32,
-            cursor_plane_size.h as u32,
-            DrmFourcc::Argb8888,
-            &[DrmModifier::Linear],
-        ) {
-            Ok(buffer) => buffer,
-            Err(err) => {
-                debug!("failed to create cursor buffer: {}", err);
-                return None;
-            }
-        };
-
-        // if we fail to export a framebuffer for our buffer we can skip the rest
-        let framebuffer = match cursor_state.framebuffer_exporter.add_framebuffer(
-            self.surface.device_fd(),
-            ExportBuffer::Allocator(&cursor_buffer),
-            false,
-        ) {
-            Ok(Some(fb)) => fb,
-            Ok(None) => {
-                debug!(
-                    "failed to export framebuffer for cursor {:?}: no framebuffer available",
-                    plane_info.handle
-                );
-                return None;
-            }
-            Err(err) => {
-                debug!(
-                    "failed to export framebuffer for cursor {:?}: {}",
-                    plane_info.handle, err
-                );
-                return None;
-            }
-        };
-
         let cursor_buffer_size = cursor_plane_size.to_logical(1).to_buffer(1, Transform::Normal);
 
-        #[cfg(not(feature = "renderer_pixman"))]
-        if !copy_element_to_cursor_bo(
-            renderer,
-            element,
+        let cache_key = CursorContentKey::new(renderer, element).map(|content| CursorCacheKey {
+            content,
             element_size,
-            cursor_plane_size,
+            plane_size: cursor_plane_size,
+            src: element.src(),
+            element_transform: element.transform(),
+            alpha: element.alpha(),
             output_transform,
-            &mut cursor_buffer,
-        ) {
-            tracing::trace!("failed to copy element to cursor bo, skipping element on cursor plane");
-            return None;
-        }
+            scale,
+            post_blend: self.cursor_post_blend,
+        });
+        let cached = cache_key
+            .as_ref()
+            .and_then(|key| cursor_state.buffer_cache.get(key));
 
-        #[cfg(feature = "renderer_pixman")]
-        if !copy_element_to_cursor_bo(
-            renderer,
-            element,
-            element_size,
-            cursor_plane_size,
-            output_transform,
-            &mut cursor_buffer,
-        ) {
-            profiling::scope!("render cursor plane");
-            tracing::trace!("cursor fast-path copy failed, falling back to rendering using offscreen buffer");
-
-            let Some(storage) = element.underlying_storage(renderer) else {
-                trace!("Can't obtain cursor's underlying storage");
-                return None;
+        let (cursor_buffer, framebuffer) = if let Some(cached) = cached {
+            trace!("reusing cached cursor buffer for element {:?}", element.id());
+            cached
+        } else {
+            // if we fail to create a buffer we can just return false and
+            // force the cursor to be rendered on the primary plane
+            let mut cursor_buffer = match cursor_state.allocator.create_buffer(
+                cursor_plane_size.w as u32,
+                cursor_plane_size.h as u32,
+                DrmFourcc::Argb8888,
+                &[DrmModifier::Linear],
+            ) {
+                Ok(buffer) => buffer,
+                Err(err) => {
+                    debug!("failed to create cursor buffer: {}", err);
+                    return None;
+                }
             };
 
-            let pixman_renderer = cursor_state.pixman_renderer.as_mut()?;
+            // if we fail to export a framebuffer for our buffer we can skip the rest
+            let framebuffer = match cursor_state.framebuffer_exporter.add_framebuffer(
+                self.surface.device_fd(),
+                ExportBuffer::Allocator(&cursor_buffer),
+                false,
+            ) {
+                Ok(Some(fb)) => fb,
+                Ok(None) => {
+                    debug!(
+                        "failed to export framebuffer for cursor {:?}: no framebuffer available",
+                        plane_info.handle
+                    );
+                    return None;
+                }
+                Err(err) => {
+                    debug!(
+                        "failed to export framebuffer for cursor {:?}: {}",
+                        plane_info.handle, err
+                    );
+                    return None;
+                }
+            };
 
-            // Create a pixman image from the source cursor data. This will either be set by the
-            // client, or the compositor's choice.
-            let cursor_texture = match storage {
-                UnderlyingStorage::Wayland(buffer) => pixman_renderer
-                    .import_buffer(buffer, None, &[element.src().to_i32_up()])
-                    .transpose()
-                    .ok()
-                    .flatten(),
-                UnderlyingStorage::Memory(memory) => {
-                    let format = memory.format();
-                    let size = memory.size();
-                    let Ok(pixman_format) = pixman::FormatCode::try_from(format) else {
-                        debug!("No pixman format for {format}");
-                        return None;
-                    };
-                    unsafe {
-                        match pixman::Image::from_raw_mut(
-                            pixman_format,
-                            size.w as usize,
-                            size.h as usize,
-                            memory.as_ptr() as *mut u32,
-                            memory.stride() as usize,
-                            false,
-                        ) {
-                            Ok(image) => Some(PixmanTexture::from(image)),
-                            Err(e) => {
-                                debug!("pixman cursor: {e}");
-                                None
+            #[cfg(not(feature = "renderer_pixman"))]
+            if !copy_element_to_cursor_bo(
+                renderer,
+                element,
+                element_size,
+                cursor_plane_size,
+                output_transform,
+                &mut cursor_buffer,
+            ) {
+                tracing::trace!("failed to copy element to cursor bo, skipping element on cursor plane");
+                return None;
+            }
+
+            #[cfg(feature = "renderer_pixman")]
+            if !copy_element_to_cursor_bo(
+                renderer,
+                element,
+                element_size,
+                cursor_plane_size,
+                output_transform,
+                &mut cursor_buffer,
+            ) {
+                profiling::scope!("render cursor plane");
+                tracing::trace!(
+                    "cursor fast-path copy failed, falling back to rendering using offscreen buffer"
+                );
+
+                let Some(storage) = element.underlying_storage(renderer) else {
+                    trace!("Can't obtain cursor's underlying storage");
+                    return None;
+                };
+
+                let pixman_renderer = cursor_state.pixman_renderer.as_mut()?;
+
+                // Create a pixman image from the source cursor data. This will either be set by the
+                // client, or the compositor's choice.
+                let cursor_texture = match storage {
+                    UnderlyingStorage::Wayland(buffer) => pixman_renderer
+                        .import_buffer(buffer, None, &[element.src().to_i32_up()])
+                        .transpose()
+                        .ok()
+                        .flatten(),
+                    UnderlyingStorage::Memory(memory) => {
+                        let format = memory.format();
+                        let size = memory.size();
+                        let Ok(pixman_format) = pixman::FormatCode::try_from(format) else {
+                            debug!("No pixman format for {format}");
+                            return None;
+                        };
+                        unsafe {
+                            match pixman::Image::from_raw_mut(
+                                pixman_format,
+                                size.w as usize,
+                                size.h as usize,
+                                memory.as_ptr() as *mut u32,
+                                memory.stride() as usize,
+                                false,
+                            ) {
+                                Ok(image) => Some(PixmanTexture::from(image)),
+                                Err(e) => {
+                                    debug!("pixman cursor: {e}");
+                                    None
+                                }
                             }
                         }
                     }
+                }?;
+
+                let ret = cursor_buffer
+                    .map_mut::<_, Result<_, PixmanError>>(
+                        0,
+                        0,
+                        cursor_buffer_size.w as u32,
+                        cursor_buffer_size.h as u32,
+                        |mbo| {
+                            let plane_pixman_format =
+                                pixman::FormatCode::try_from(DrmFourcc::Argb8888).unwrap();
+                            let mut cursor_dst = unsafe {
+                                pixman::Image::from_raw_mut(
+                                    plane_pixman_format,
+                                    mbo.width() as usize,
+                                    mbo.height() as usize,
+                                    mbo.buffer_mut().as_mut_ptr() as *mut u32,
+                                    mbo.stride() as usize,
+                                    false,
+                                )
+                            }
+                            .map_err(|_| PixmanError::ImportFailed)?;
+                            let mut framebuffer = pixman_renderer.bind(&mut cursor_dst)?;
+                            let mut frame = pixman_renderer.render(
+                                &mut framebuffer,
+                                cursor_plane_size,
+                                output_transform,
+                            )?;
+                            frame.clear(Color32F::TRANSPARENT, &[Rectangle::from_size(cursor_plane_size)])?;
+                            let src = element.src();
+                            let dst = Rectangle::from_size(element_geometry.size);
+                            frame.render_texture_from_to(
+                                &cursor_texture,
+                                src,
+                                dst,
+                                &[dst],
+                                &[],
+                                element.transform(),
+                                element.alpha(),
+                            )?;
+                            let _ = frame.finish()?.wait(); // what can we do?
+                            Ok(())
+                        },
+                    )
+                    .expect("Lost track of cursor device");
+
+                if let Err(err) = ret {
+                    debug!("{err}");
+                    return None;
                 }
-            }?;
+            };
 
-            let ret = cursor_buffer
-                .map_mut::<_, Result<_, PixmanError>>(
+            let transform = if self.cursor_post_blend {
+                self.cursor_buffer_transform_post_blend.as_ref()
+            } else {
+                self.cursor_buffer_transform.as_ref()
+            };
+            if let Some(transform) = transform {
+                let res = cursor_buffer.map_mut(
                     0,
                     0,
-                    cursor_buffer_size.w as u32,
-                    cursor_buffer_size.h as u32,
+                    cursor_plane_size.w as u32,
+                    cursor_plane_size.h as u32,
                     |mbo| {
-                        let plane_pixman_format = pixman::FormatCode::try_from(DrmFourcc::Argb8888).unwrap();
-                        let mut cursor_dst = unsafe {
-                            pixman::Image::from_raw_mut(
-                                plane_pixman_format,
-                                mbo.width() as usize,
-                                mbo.height() as usize,
-                                mbo.buffer_mut().as_mut_ptr() as *mut u32,
-                                mbo.stride() as usize,
-                                false,
-                            )
-                        }
-                        .map_err(|_| PixmanError::ImportFailed)?;
-                        let mut framebuffer = pixman_renderer.bind(&mut cursor_dst)?;
-                        let mut frame =
-                            pixman_renderer.render(&mut framebuffer, cursor_plane_size, output_transform)?;
-                        frame.clear(Color32F::TRANSPARENT, &[Rectangle::from_size(cursor_plane_size)])?;
-                        let src = element.src();
-                        let dst = Rectangle::from_size(element_geometry.size);
-                        frame.render_texture_from_to(
-                            &cursor_texture,
-                            src,
-                            dst,
-                            &[dst],
-                            &[],
-                            element.transform(),
-                            element.alpha(),
-                        )?;
-                        let _ = frame.finish()?.wait(); // what can we do?
-                        Ok(())
+                        let stride = mbo.stride();
+                        let size = (mbo.width(), mbo.height());
+                        (transform.0)(mbo.buffer_mut(), stride, size);
                     },
-                )
-                .expect("Lost track of cursor device");
-
-            if let Err(err) = ret {
-                debug!("{err}");
-                return None;
+                );
+                if let Err(err) = res {
+                    debug!("failed to apply cursor buffer transform: {err}");
+                    return None;
+                }
             }
+
+            let cursor_buffer = Arc::new(cursor_buffer);
+            let framebuffer = CachedDrmFramebuffer::new(DrmFramebuffer::Gbm(framebuffer));
+            if let Some(key) = cache_key {
+                cursor_state
+                    .buffer_cache
+                    .insert(key, cursor_buffer.clone(), framebuffer.clone());
+            }
+            (cursor_buffer, framebuffer)
         };
+        self.cursor_buffer_transform_dirty = false;
 
         let src = Rectangle::from_size(cursor_buffer_size).to_f64();
         let dst = Rectangle::new(cursor_plane_location, cursor_plane_size);
@@ -3382,12 +4379,13 @@ where
                 format: framebuffer.format(),
             },
             buffer: DrmScanoutBuffer {
-                buffer: ScanoutBuffer::Cursor(Arc::new(cursor_buffer)),
-                fb: CachedDrmFramebuffer::new(DrmFramebuffer::Gbm(framebuffer)),
+                buffer: ScanoutBuffer::Cursor(cursor_buffer),
+                fb: framebuffer,
             },
             damage_clips: None,
             plane_claim,
             sync: None,
+            color_pipeline: None,
         };
         let is_compatible = previous_state
             .plane_state(plane_info.handle)
@@ -3421,6 +4419,7 @@ where
                 commit: element.current_commit(),
                 z_index: element_zindex,
                 cursor_size: Some(element_size),
+                cursor_post_blend: self.cursor_post_blend,
             }),
             config: Some(config),
         };
@@ -3436,6 +4435,7 @@ where
                     plane_info.handle,
                     plane_state,
                     false,
+                    PresentationMode::VSync,
                 )
                 .is_ok()
         };
@@ -3531,7 +4531,7 @@ where
                 .framebuffer_exporter
                 .add_framebuffer(self.surface.device_fd(), export_buffer, allow_opaque_fallback)
                 .map_err(|err| {
-                    trace!("failed to add framebuffer: {:?}", err);
+                    debug!("failed to add framebuffer: {:?}", err);
                     ExportBufferError::ExportFailed
                 })
                 .and_then(|fb| {
@@ -3540,7 +4540,7 @@ where
                 });
 
             if fb.is_err() {
-                trace!(
+                debug!(
                     "could not import framebuffer for element {:?} underlying storage {:?}",
                     element_id, &underlying_storage
                 );
@@ -3720,6 +4720,7 @@ where
         output_transform: Transform,
         output_geometry: Rectangle<i32, Physical>,
         frame_flags: FrameFlags,
+        presentation_mode: PresentationMode,
     ) -> Result<PlaneAssignment, Option<RenderingReason>>
     where
         R: Renderer,
@@ -3867,7 +4868,14 @@ where
                 return Err(None);
             }
 
-            self.try_assign_plane(element, element_config, plane, scale, frame_state)
+            self.try_assign_plane(
+                element,
+                element_config,
+                plane,
+                scale,
+                frame_state,
+                presentation_mode,
+            )
         };
 
         // First try to assign the element to a compatible plane, this can save us
@@ -3891,7 +4899,12 @@ where
                     "skipping direct scan-out on {:?} with zpos {:?}, element {:?} geometry {:?}, test already known to fail",
                     plane.handle, plane.zpos, element_id, element_config.geometry,
                 );
-                rendering_reason = rendering_reason.or(Some(RenderingReason::ScanoutFailed));
+                rendering_reason =
+                    rendering_reason.or(Some(if presentation_mode == PresentationMode::Async {
+                        RenderingReason::AsyncScanoutFailed
+                    } else {
+                        RenderingReason::ScanoutFailed
+                    }));
                 continue;
             }
 
@@ -3899,7 +4912,10 @@ where
                 Ok(plane) => return Ok(plane),
                 Err(err) => {
                     // if the test failed save that in the tested element state
-                    if let Some(RenderingReason::ScanoutFailed) = err {
+                    if matches!(
+                        err,
+                        Some(RenderingReason::ScanoutFailed) | Some(RenderingReason::AsyncScanoutFailed)
+                    ) {
                         element_config.failed_planes.overlay_bitmask |= 1 << index;
                     }
 
@@ -3925,6 +4941,7 @@ where
         plane: &PlaneInfo,
         scale: Scale<f64>,
         frame_state: &mut CompositorFrameState<A, F>,
+        presentation_mode: PresentationMode,
     ) -> Result<PlaneAssignment, Option<RenderingReason>>
     where
         R: Renderer,
@@ -3940,13 +4957,63 @@ where
             }
         };
 
+        // Elements with a color transform may only reach a plane whose pipeline can express
+        // it; without color transform state, elements the current policy denies must be
+        // rendered instead.
+        let is_primary = plane.handle == self.surface.plane();
+        let format = element_config.properties.format.code;
+        let color_pipeline = match self.scanout_color_pipeline(element_id, plane.handle, format) {
+            Ok(pipeline) if is_primary => self.with_post_blend_reset(pipeline),
+            Ok(pipeline) => pipeline,
+            Err(()) => match is_primary
+                .then(|| self.post_blend_offload_pipeline(element_id, format, frame_state))
+                .flatten()
+            {
+                Some(pipeline) => {
+                    trace!(
+                        "scanning out element {:?} on primary {:?} with the encode offloaded behind blending",
+                        element_id, plane.handle,
+                    );
+                    Some(pipeline)
+                }
+                None => {
+                    trace!(
+                        "skipping direct scan-out on {:?} with zpos {:?} for element {:?}, color transform not expressible",
+                        plane.handle, plane.zpos, element_id,
+                    );
+                    return Err(Some(RenderingReason::ColorTransformUnsupported));
+                }
+            },
+        };
+
         // Try to assign the element to a plane
         trace!(
             "testing direct scan-out for element {:?} on {:?} with zpos {:?}: fb: {:?}, element_geometry: {:?}",
             element_id, plane.handle, plane.zpos, &element_config.buffer.fb, element_config.geometry
         );
 
-        if !plane.formats.contains(&element_config.properties.format) {
+        if presentation_mode == PresentationMode::Async {
+            // For async page flips we want to make sure to avoid unnecessary testing.
+            // If we know the supported formats we will make sure to only test if the
+            // buffer format is actually supported.
+            //
+            // If we don't know because the driver does not announce async formats we
+            // will take the slower path and test what actually works.
+            // At the time of writing only the intel driver supports the async formats.
+            let async_format_might_supported = plane
+                .formats_async
+                .as_ref()
+                .map(|formats| formats.contains(&element_config.properties.format))
+                .unwrap_or(true);
+
+            if !async_format_might_supported {
+                trace!(
+                    "skipping direct scan-out on {:?} with zpos {:?} for element {:?}, async format {:?} not supported",
+                    plane.handle, plane.zpos, element_id, element_config.properties.format,
+                );
+                return Err(Some(RenderingReason::AsyncFormatUnsupported));
+            }
+        } else if !plane.formats.contains(&element_config.properties.format) {
             trace!(
                 "skipping direct scan-out on {:?} with zpos {:?} for element {:?}, format {:?} not supported",
                 plane.handle, plane.zpos, element_id, element_config.properties.format,
@@ -4001,6 +5068,7 @@ where
                 .buffer
                 .buffer
                 .acquire_point(self.signaled_fence.as_ref()),
+            color_pipeline,
         };
 
         let is_compatible = previous_state
@@ -4038,11 +5106,19 @@ where
                 commit: element.current_commit(),
                 z_index: element_config.z_index,
                 cursor_size: None,
+                cursor_post_blend: false,
             }),
             config: Some(config),
         };
 
-        let res = if is_compatible {
+        // In case we try to change the presentation mode we have to re-test
+        let presentation_mode_unchanged = self
+            .pending_frame
+            .as_ref()
+            .map(|frame| frame.presentation_mode == presentation_mode)
+            .unwrap_or(false);
+
+        let res = if is_compatible && presentation_mode_unchanged {
             trace!(
                 "skipping atomic test for compatible element {:?} on {:?} with zpos {:?}",
                 element_id, plane.handle, plane.zpos,
@@ -4050,6 +5126,26 @@ where
             frame_state.set_state(plane.handle, plane_state);
             true
         } else {
+            // Async page flips are a bit special as they are only allowed to
+            // change the fb_id, damage rects and fence. An async page flip will
+            // fail if we change anything else, including enabling the plane or
+            // changing the position.
+            //
+            // So how to we get the element on the plane if the plane support the format
+            // but we are not allowed to enable the plane?
+            // We will lie here and do a non async test to check if we can even put the
+            // element on the plane. This will make the async page flip fail, but might
+            // put the element on it and allow the next async flip to succeed.
+            // The next test will detect that the presentation mode has changed and the
+            // plane is compatible, in which case we will do an async test commit.
+            // If this fails we are out of luck and the element won't be put on a plane.
+            // The logic around failed planes should prevent a test cycle.
+            let presentation_mode_test = if is_compatible {
+                presentation_mode
+            } else {
+                PresentationMode::VSync
+            };
+
             frame_state
                 .test_state(
                     &self.surface,
@@ -4057,6 +5153,7 @@ where
                     plane.handle,
                     plane_state,
                     false,
+                    presentation_mode_test,
                 )
                 .is_ok()
         };
@@ -4074,7 +5171,11 @@ where
                 plane.handle, plane.zpos, element_id
             );
 
-            Err(Some(RenderingReason::ScanoutFailed))
+            if presentation_mode == PresentationMode::Async {
+                Err(Some(RenderingReason::AsyncScanoutFailed))
+            } else {
+                Err(Some(RenderingReason::ScanoutFailed))
+            }
         }
     }
 
@@ -4095,6 +5196,34 @@ where
 
         Ok(())
     }
+}
+
+/// Upper bound for the resolved-color-pipeline cache; entries are keyed by (plane, transform)
+/// and a frame only ever uses a handful of distinct transforms.
+const RESOLVED_COLOR_PIPELINE_CACHE_SIZE: usize = 32;
+
+/// Discovers the color pipelines of all planes the compositor may use.
+fn discover_plane_color_pipelines(
+    surface: &DrmSurface,
+    planes: &Planes,
+) -> HashMap<plane::Handle, Vec<ColorPipeline>> {
+    let mut map = HashMap::new();
+    let handles = std::iter::once(surface.plane())
+        .chain(planes.overlay.iter().map(|info| info.handle))
+        .chain(planes.cursor.iter().map(|info| info.handle));
+    for handle in handles {
+        match surface.plane_color_pipelines(handle) {
+            Ok(pipelines) => {
+                if !pipelines.is_empty() {
+                    map.insert(handle, pipelines);
+                }
+            }
+            Err(err) => {
+                debug!("failed to query color pipelines of {handle:?}: {err:?}");
+            }
+        }
+    }
+    map
 }
 
 #[inline]

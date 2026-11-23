@@ -1,10 +1,11 @@
 use std::io;
+use std::ops::RangeInclusive;
 use std::os::unix::io::{AsFd, BorrowedFd};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use drm::Device as BasicDevice;
-use drm::control::{Device as ControlDevice, Mode, connector, crtc, framebuffer, plane};
+use drm::control::{Device as ControlDevice, Mode, PageFlipFlags, connector, crtc, framebuffer, plane};
 
 use libc::dev_t;
 
@@ -13,7 +14,11 @@ pub(super) mod atomic;
 pub(super) mod gbm;
 pub(super) mod legacy;
 use super::{
-    DrmDeviceFd, PlaneClaim, PlaneInfo, PlaneType, Planes, device::PlaneClaimStorage, error::Error,
+    DrmDeviceFd, PlaneClaim, PlaneInfo, PlaneType, Planes,
+    color::{Colorspace, ConnectorColorState},
+    colorop::{ColorPipeline, ResolvedColorPipeline},
+    device::PlaneClaimStorage,
+    error::Error,
     plane_type,
 };
 use crate::utils::DevPath;
@@ -157,6 +162,12 @@ pub struct PlaneConfig<'a> {
     pub fb: framebuffer::Handle,
     /// Optional fence
     pub fence: Option<BorrowedFd<'a>>,
+    /// Color pipeline to process the plane's pixels with during scanout.
+    ///
+    /// `None` sets the plane's `COLOR_PIPELINE` property to `Bypass` (when the plane has
+    /// one); `Some` selects the resolved pipeline and programs its colorops in the same
+    /// commit. See [`ScanoutColorTransform::resolve`](super::colorop::ScanoutColorTransform::resolve).
+    pub color_pipeline: Option<&'a ResolvedColorPipeline>,
 }
 
 /// VRR support state
@@ -215,6 +226,17 @@ impl DrmSurface {
     /// Returns the [`PlaneInfo`] of the underlying primary [`plane`](drm::control::plane) of this surface
     pub fn plane_info(&self) -> &PlaneInfo {
         &self.primary_plane.0
+    }
+
+    /// Returns the color pipelines advertised on the given plane.
+    ///
+    /// See [`DrmDevice::plane_color_pipelines`](super::DrmDevice::plane_color_pipelines) for
+    /// more details; an empty list means the plane offers no (usable) pipelines.
+    pub fn plane_color_pipelines(&self, plane: plane::Handle) -> Result<Vec<ColorPipeline>, Error> {
+        if self.is_legacy() {
+            return Ok(Vec::new());
+        }
+        super::colorop::plane_color_pipelines(self, plane)
     }
 
     /// Currently used [`connector`](drm::control::connector)s of this surface
@@ -351,6 +373,87 @@ impl DrmSurface {
         }
     }
 
+    /// Returns the colorspaces supported by the given connector's `Colorspace` property.
+    ///
+    /// Contains at least [`Colorspace::Default`], which is also the only entry if the
+    /// connector has no `Colorspace` property or the underlying implementation is using the
+    /// legacy DRM api.
+    pub fn supported_colorspaces(&self, conn: connector::Handle) -> Result<Vec<Colorspace>, Error> {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.supported_colorspaces(conn),
+            DrmSurfaceInternal::Legacy(_) => Ok(vec![Colorspace::Default]),
+        }
+    }
+
+    /// Returns whether the given connector supports the `HDR_OUTPUT_METADATA` property.
+    ///
+    /// Note: This will always return `false` if the underlying implementation is using the
+    /// legacy DRM api.
+    pub fn hdr_metadata_supported(&self, conn: connector::Handle) -> Result<bool, Error> {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.hdr_metadata_supported(conn),
+            DrmSurfaceInternal::Legacy(_) => Ok(false),
+        }
+    }
+
+    /// Returns the valid range of the given connector's `max bpc` property, or `None` if the
+    /// connector has no such property or the underlying implementation is using the legacy
+    /// DRM api.
+    pub fn max_bpc_range(&self, conn: connector::Handle) -> Result<Option<RangeInclusive<u32>>, Error> {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.max_bpc_range(conn),
+            DrmSurfaceInternal::Legacy(_) => Ok(None),
+        }
+    }
+
+    /// Returns the [`ConnectorColorState`] to be used after the next commit.
+    pub fn pending_color_state(&self) -> ConnectorColorState {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.pending_color_state(),
+            DrmSurfaceInternal::Legacy(_) => ConnectorColorState::default(),
+        }
+    }
+
+    /// Returns the currently active [`ConnectorColorState`].
+    pub fn current_color_state(&self) -> ConnectorColorState {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.current_color_state(),
+            DrmSurfaceInternal::Legacy(_) => ConnectorColorState::default(),
+        }
+    }
+
+    /// Stages a new [`ConnectorColorState`] (colorspace, HDR metadata, max bpc) to be applied
+    /// on the next commit.
+    ///
+    /// A change to the color state causes [`DrmSurface::commit_pending`] to return `true`; the
+    /// state is applied together with the mode, CRTC and plane state in a *single* atomic
+    /// commit. It is never applied via page flips: some drivers treat connector color property
+    /// changes as requiring a full modeset and misbehave when they are committed with
+    /// incomplete pipeline state.
+    ///
+    /// Use [`supported_colorspaces`](DrmSurface::supported_colorspaces),
+    /// [`hdr_metadata_supported`](DrmSurface::hdr_metadata_supported) and
+    /// [`max_bpc_range`](DrmSurface::max_bpc_range) to probe for driver support, and the
+    /// sink's EDID (e.g. via `smithay-drm-extras`) for what the connected display can accept.
+    ///
+    /// Fails with [`Error::UnknownProperty`] if the state requests a property (or colorspace)
+    /// a connector doesn't expose, or on the legacy DRM api for any non-default state.
+    pub fn use_color_state(&self, state: ConnectorColorState) -> Result<(), Error> {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.use_color_state(state),
+            DrmSurfaceInternal::Legacy(_) => {
+                if state == ConnectorColorState::default() {
+                    Ok(())
+                } else {
+                    Err(Error::UnknownProperty {
+                        handle: self.crtc.into(),
+                        name: "Colorspace",
+                    })
+                }
+            }
+        }
+    }
+
     /// Disables the given plane.
     ///
     /// Errors if the plane is not supported by this crtc or if the underlying
@@ -384,9 +487,10 @@ impl DrmSurface {
         &self,
         planes: impl IntoIterator<Item = PlaneState<'a>>,
         allow_modeset: bool,
+        async_commit: bool,
     ) -> Result<(), Error> {
         match &*self.internal {
-            DrmSurfaceInternal::Atomic(surf) => surf.test_state(planes, allow_modeset),
+            DrmSurfaceInternal::Atomic(surf) => surf.test_state(planes, allow_modeset, async_commit),
             DrmSurfaceInternal::Legacy(surf) => {
                 let fb = ensure_legacy_planes(self, planes)?;
 
@@ -416,13 +520,13 @@ impl DrmSurface {
     pub fn commit<'a>(
         &self,
         planes: impl IntoIterator<Item = PlaneState<'a>>,
-        event: bool,
+        flip_flags: PageFlipFlags,
     ) -> Result<(), Error> {
         match &*self.internal {
-            DrmSurfaceInternal::Atomic(surf) => surf.commit(planes, event),
+            DrmSurfaceInternal::Atomic(surf) => surf.commit(planes, flip_flags),
             DrmSurfaceInternal::Legacy(surf) => {
                 let fb = ensure_legacy_planes(self, planes)?;
-                surf.commit(fb, event)
+                surf.commit(fb, flip_flags)
             }
         }
     }
@@ -438,13 +542,13 @@ impl DrmSurface {
     pub fn page_flip<'a>(
         &self,
         planes: impl IntoIterator<Item = PlaneState<'a>>,
-        event: bool,
+        flip_flags: PageFlipFlags,
     ) -> Result<(), Error> {
         match &*self.internal {
-            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, event),
+            DrmSurfaceInternal::Atomic(surf) => surf.page_flip(planes, flip_flags),
             DrmSurfaceInternal::Legacy(surf) => {
                 let fb = ensure_legacy_planes(self, planes)?;
-                surf.page_flip(fb, event)
+                surf.page_flip(fb, flip_flags)
             }
         }
     }

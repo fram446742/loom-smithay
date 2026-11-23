@@ -16,6 +16,7 @@ pub use self::fd::{DrmDeviceFd, WeakDrmDeviceFd};
 pub(super) mod legacy;
 use crate::utils::{Buffer, DevPath, Size};
 
+use super::colorop::ColorPipeline;
 use super::error::AccessError;
 use super::surface::{DrmSurface, DrmSurfaceInternal, atomic::AtomicDrmSurface, legacy::LegacyDrmSurface};
 use super::{Planes, error::Error, planes};
@@ -109,6 +110,7 @@ pub struct DrmDevice {
     pub(super) dev_id: dev_t,
     pub(crate) internal: Arc<DrmDeviceInternal>,
     has_universal_planes: bool,
+    has_async_page_flips: bool,
     cursor_size: Size<u32, Buffer>,
     resources: ResourceHandles,
     plane_claim_storage: PlaneClaimStorage,
@@ -140,6 +142,14 @@ impl DrmDeviceInternal {
             DrmDeviceInternal::Atomic(dev) => &dev.fd,
             DrmDeviceInternal::Legacy(dev) => &dev.fd,
         }
+    }
+
+    fn has_async_page_flips(&self) -> bool {
+        let async_cap = match self {
+            DrmDeviceInternal::Atomic(_) => DriverCapability::AtomicASyncPageFlip,
+            DrmDeviceInternal::Legacy(_) => DriverCapability::ASyncPageFlip,
+        };
+        self.device_fd().get_driver_capability(async_cap).unwrap_or(0) == 1
     }
 
     fn span(&self) -> &tracing::Span {
@@ -214,12 +224,14 @@ impl DrmDevice {
         })?;
 
         let internal = Arc::new(DrmDevice::create_internal(fd, active, disable_connectors)?);
+        let has_async_page_flips = internal.has_async_page_flips();
 
         Ok((
             DrmDevice {
                 dev_id,
                 internal: internal.clone(),
                 has_universal_planes,
+                has_async_page_flips,
                 cursor_size,
                 resources,
                 plane_claim_storage: Default::default(),
@@ -274,6 +286,30 @@ impl DrmDevice {
     /// Returns a set of available planes for a given crtc
     pub fn planes(&self, crtc: &crtc::Handle) -> Result<Planes, Error> {
         planes(self, crtc, self.has_universal_planes)
+    }
+
+    /// Returns whether the color pipeline uAPI (`DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE`) is
+    /// enabled on this device.
+    ///
+    /// This requires an atomic device, a kernel with the color pipeline API (Linux 6.19+) and
+    /// `SMITHAY_NO_PLANE_COLOR_PIPELINE` not being set. Individual planes may still expose no
+    /// pipelines even when this returns `true`.
+    pub fn plane_color_pipelines_supported(&self) -> bool {
+        match &*self.internal {
+            DrmDeviceInternal::Atomic(dev) => dev.has_plane_color_pipeline,
+            DrmDeviceInternal::Legacy(_) => false,
+        }
+    }
+
+    /// Returns the color pipelines advertised on the given plane.
+    ///
+    /// Returns an empty list if the device or kernel does not support color pipelines, or if
+    /// the driver exposes none on this plane (e.g. cursor planes on amdgpu).
+    pub fn plane_color_pipelines(&self, plane: plane::Handle) -> Result<Vec<ColorPipeline>, Error> {
+        if !self.plane_color_pipelines_supported() {
+            return Ok(Vec::new());
+        }
+        super::colorop::plane_color_pipelines(self, plane)
     }
 
     /// Claim a plane so that it won't be used by a different crtc
@@ -373,6 +409,7 @@ impl DrmDevice {
                 mapping,
                 mode,
                 connectors,
+                self.has_async_page_flips,
             )?)
         } else {
             DrmSurfaceInternal::Legacy(LegacyDrmSurface::new(
@@ -381,6 +418,7 @@ impl DrmDevice {
                 crtc,
                 mode,
                 connectors,
+                self.has_async_page_flips,
             )?)
         };
         let internal = Arc::new(internal);
