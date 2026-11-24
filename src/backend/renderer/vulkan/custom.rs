@@ -21,7 +21,9 @@ use ash::vk;
 use super::{CleanupItem, Device, VulkanError};
 
 /// Maximum number of textures a custom program can sample.
-pub const MAX_CUSTOM_TEXTURES: usize = 2;
+/// Enough for niri's global shader set (`niri_screen`, `niri_prev`,
+/// `niri_screen_prev`, `niri_buffer`, `niri_source`) plus headroom.
+pub const MAX_CUSTOM_TEXTURES: usize = 8;
 
 /// Maximum size in bytes of a custom program's uniform block.
 ///

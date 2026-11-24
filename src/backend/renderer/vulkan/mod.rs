@@ -1221,7 +1221,9 @@ impl VulkanRenderer {
         let sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(DESCRIPTOR_POOL_SIZE),
+                // Each custom-program set can bind up to MAX_CUSTOM_TEXTURES
+                // samplers, so the pool must cover the worst case.
+                .descriptor_count(DESCRIPTOR_POOL_SIZE * custom::MAX_CUSTOM_TEXTURES as u32),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
                 .descriptor_count(64),
