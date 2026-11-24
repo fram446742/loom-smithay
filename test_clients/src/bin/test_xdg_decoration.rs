@@ -10,9 +10,7 @@ use protocols::xdg::decoration::zv1::client::{
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_output, delegate_registry, delegate_shm, delegate_xdg_shell,
-    delegate_xdg_window,
-    output::{OutputHandler, OutputState},
+    delegate_registry, output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     shell::{
@@ -266,11 +264,6 @@ impl ProvidesRegistryState for App {
     }
     registry_handlers![OutputState];
 }
-
-delegate_compositor!(App);
-delegate_output!(App);
-delegate_shm!(App);
-delegate_xdg_shell!(App);
-delegate_xdg_window!(App);
 delegate_registry!(App);
+smithay_client_toolkit::delegate_dispatch2!(App);
 delegate_noop!(App: ZxdgDecorationManagerV1);

@@ -6,9 +6,7 @@ use smithay_client_toolkit::reexports::{calloop, client as wayland_client};
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_output, delegate_registry, delegate_shm, delegate_xdg_shell,
-    delegate_xdg_window,
-    output::{OutputHandler, OutputState},
+    delegate_registry, output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     shell::{
@@ -183,15 +181,8 @@ impl App {
         );
     }
 }
-
-delegate_compositor!(App);
-delegate_output!(App);
-delegate_shm!(App);
-
-delegate_xdg_shell!(App);
-delegate_xdg_window!(App);
-
 delegate_registry!(App);
+smithay_client_toolkit::delegate_dispatch2!(App);
 
 impl OutputHandler for App {
     fn output_state(&mut self) -> &mut OutputState {

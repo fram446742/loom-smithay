@@ -2,8 +2,7 @@
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_output, delegate_pointer, delegate_pointer_constraints, delegate_registry,
-    delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    delegate_registry,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop, client as wayland_client,
@@ -207,18 +206,8 @@ impl App {
         );
     }
 }
-
-delegate_compositor!(App);
-delegate_output!(App);
-delegate_shm!(App);
-
-delegate_xdg_shell!(App);
-delegate_xdg_window!(App);
-
 delegate_registry!(App);
-delegate_seat!(App);
-delegate_pointer!(App);
-delegate_pointer_constraints!(App);
+smithay_client_toolkit::delegate_dispatch2!(App);
 delegate_noop!(App: WlRegion);
 
 impl SeatHandler for App {

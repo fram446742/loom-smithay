@@ -803,22 +803,6 @@ fn get_surface_dmabuf_feedback(
         .build()
         .unwrap();
 
-    let async_feedback = builder
-        .add_preference_tranche(
-            surface.device_fd().dev_id().unwrap(),
-            zwp_linux_dmabuf_feedback_v1::TrancheFlags::Scanout,
-            async_planes_formats,
-            4u32..=6,
-        )
-        .add_preference_tranche(
-            scanout_node.dev_id(),
-            zwp_linux_dmabuf_feedback_v1::TrancheFlags::Sampling,
-            render_formats,
-            4u32..=6,
-        )
-        .build()
-        .unwrap();
-
     Some(SurfaceDmabufFeedback {
         render_feedback,
         scanout_feedback,

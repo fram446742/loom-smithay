@@ -8,6 +8,7 @@ use smithay_client_toolkit::{
             protocol::{wl_callback::WlCallback, wl_shm, wl_surface::WlSurface},
         },
     },
+    compositor::FrameCallbackData,
     shm::slot::{Buffer, SlotPool},
 };
 
@@ -76,7 +77,7 @@ pub fn draw<D>(
     shift: &mut u32,
 ) where
     D: 'static,
-    D: Dispatch<WlCallback, WlSurface>,
+    D: Dispatch<WlCallback, FrameCallbackData>,
 {
     let stride = width as i32 * 4;
 
@@ -105,7 +106,7 @@ pub fn draw<D>(
 
     wl_surface.damage_buffer(0, 0, width as i32, height as i32);
 
-    wl_surface.frame(qh, wl_surface.clone());
+    wl_surface.frame(qh, FrameCallbackData(wl_surface.clone()));
 
     buffer.attach_to(wl_surface).expect("buffer attach");
     wl_surface.commit();

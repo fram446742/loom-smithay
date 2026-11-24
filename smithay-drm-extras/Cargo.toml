@@ -7,6 +7,7 @@ authors = ["Bartłomiej Maryńczak <marynczakbartlomiej@gmail.com>"]
 
 [dependencies]
 libdisplay-info = { version = "0.3.0", optional = true }
+# Must match the drm version used by gbm in the smithay crate.
 drm = { version = "0.14.0" }
 
 [features]

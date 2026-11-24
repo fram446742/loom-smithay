@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
-bitflags = "2.2.1"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+bitflags = "2.13.2"
 
 [dependencies.smithay]
 path = "../"
