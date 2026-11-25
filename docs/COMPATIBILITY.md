@@ -7,12 +7,13 @@
 | Upstream base | `Smithay/smithay` `master` `a38bb709a0400759b6a4fab6129e0f1dd72808c3` |
 | First parent | `MEKCCK/smithay` `66b06706369ac97bbac2ef7711f7e85dd0d5a4fb` |
 | Second parent | `losnoco/smithay` `spicy-master` `dba9452b7a75896f69a12f961096e8d70c3b1020` |
-| Build commit | `2e8e9edbe8a89af91d6bf3369c379cff21af76ff` |
+| Build commit | `c76148907cf6dae4441aa7224ac518bc120e356a` |
 | Consumed by | better-niri `integration/elite-base` |
-| MSRV | Rust 1.88 |
+| MSRV | Rust 1.95 (edition 2024) |
 
-The docs merge commit after `2e8e9edb` does not change the crate; better-niri
-pins the build commit.
+The pin is `c7614890` (`vulkan: raise MAX_CUSTOM_TEXTURES to 8 and size the
+descriptor pool for it`); better-niri consumes this exact commit for both
+crates. Documentation commits after it do not change the crate.
 
 ## Crates and feature coupling
 

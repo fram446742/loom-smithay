@@ -10,7 +10,7 @@ niri-elite already uses is preserved.
 | Field | Value |
 | --- | --- |
 | Branch | `integration/elite-base` |
-| Build commit | `2e8e9edbe8a89af91d6bf3369c379cff21af76ff` |
+| Build commit | `c76148907cf6dae4441aa7224ac518bc120e356a` |
 | First parent | `MEKCCK/smithay` `66b06706369ac97bbac2ef7711f7e85dd0d5a4fb` (`elite-color-management`) |
 | Second parent | `losnoco/smithay` `spicy-master` `dba9452b7a75896f69a12f961096e8d70c3b1020` |
 | Upstream base | `Smithay/smithay` `master` `a38bb709a0400759b6a4fab6129e0f1dd72808c3` |
@@ -20,10 +20,12 @@ Verified:
 
 - `cargo check -p smithay` with niri's GLES feature set: pass.
 - `cargo check -p smithay --all-features` (Vulkan): pass.
-- better-niri `cargo check --workspace`, 652 tests, clippy without errors, fmt:
-  pass against this pin.
-
-Not verified: any hardware behaviour.
+- better-niri against this pin: `cargo test --workspace` 892 tests,
+  `--no-default-features` 423, clippy without errors, fmt and packaging
+  profiles: pass.
+- Hardware: DP-1 on RADV passed Vulkan renderer selection, 10-bit scanout,
+  explicit sync, VRR, two DRM devices and HDR signalling; other GPUs and the
+  full client checklist remain unverified.
 
 ## 2. What each parent contributes
 
