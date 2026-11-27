@@ -561,10 +561,10 @@ impl GlesRenderer {
             // through a second EGL context (hybrid laptops with the dGPU as primary GPU):
             // glClientWaitSync/glWaitSync return GL_INVALID_VALUE. Fall back to glFinish(),
             // which the texture upload paths already use without the Fencing capability.
-            let vendor = unsafe { CStr::from_ptr(gl.GetString(ffi::VENDOR) as *const c_char) }
-                .to_string_lossy();
-            let renderer = unsafe { CStr::from_ptr(gl.GetString(ffi::RENDERER) as *const c_char) }
-                .to_string_lossy();
+            let vendor =
+                unsafe { CStr::from_ptr(gl.GetString(ffi::VENDOR) as *const c_char) }.to_string_lossy();
+            let renderer =
+                unsafe { CStr::from_ptr(gl.GetString(ffi::RENDERER) as *const c_char) }.to_string_lossy();
             let nvidia = vendor.to_ascii_lowercase().contains("nvidia")
                 || renderer.to_ascii_lowercase().contains("nvidia");
             if nvidia {
