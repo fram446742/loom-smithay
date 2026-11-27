@@ -42,6 +42,11 @@ use profiler::SpanLocation;
 
 use self::version::GlVersion;
 
+/// GL fence sync objects are not usable across the EGL contexts of a hybrid NVIDIA + iGPU
+/// setup. Once any NVIDIA renderer exists, every renderer falls back to glFinish for shared
+/// contexts instead of creating fences.
+static NVIDIA_GL_FENCES_UNSAFE: AtomicBool = AtomicBool::new(false);
+
 use super::{
     Bind, Blit, BlitFrame, Color32F, ContextId, DebugFlags, ExportMem, Frame, ImportDma, ImportMem,
     Offscreen, Renderer, RendererSuper, Texture, TextureFilter, TextureMapping, sync::SyncPoint,
@@ -551,8 +556,26 @@ impl GlesRenderer {
             debug!("Blitting is supported");
             capabilities.push(Capability::_10Bit);
             debug!("10-bit formats are supported");
-            capabilities.push(Capability::Fencing);
-            debug!("Fencing is supported");
+
+            // NVIDIA's GL driver rejects its own fence sync objects once a texture is used
+            // through a second EGL context (hybrid laptops with the dGPU as primary GPU):
+            // glClientWaitSync/glWaitSync return GL_INVALID_VALUE. Fall back to glFinish(),
+            // which the texture upload paths already use without the Fencing capability.
+            let vendor = unsafe { CStr::from_ptr(gl.GetString(ffi::VENDOR) as *const c_char) }
+                .to_string_lossy();
+            let renderer = unsafe { CStr::from_ptr(gl.GetString(ffi::RENDERER) as *const c_char) }
+                .to_string_lossy();
+            let nvidia = vendor.to_ascii_lowercase().contains("nvidia")
+                || renderer.to_ascii_lowercase().contains("nvidia");
+            if nvidia {
+                NVIDIA_GL_FENCES_UNSAFE.store(true, Ordering::Relaxed);
+            }
+            if nvidia || NVIDIA_GL_FENCES_UNSAFE.load(Ordering::Relaxed) {
+                debug!("Fencing disabled on NVIDIA/hybrid; using glFinish for shared-context uploads");
+            } else {
+                capabilities.push(Capability::Fencing);
+                debug!("Fencing is supported");
+            }
         }
 
         if exts.iter().any(|ext| ext == "GL_OES_EGL_sync") {
@@ -2595,7 +2618,13 @@ impl GlesFrame<'_, '_> {
         }
 
         if let GlesTargetInternal::Texture { sync_lock, .. } = &mut self.target.0 {
-            sync_lock.update_write(&self.renderer.gl);
+            if self.renderer.capabilities.contains(&Capability::Fencing) {
+                sync_lock.update_write(&self.renderer.gl);
+            } else if self.renderer.egl.is_shared() {
+                unsafe {
+                    self.renderer.gl.Finish();
+                }
+            }
         }
 
         // delayed destruction until the next frame rendering.
