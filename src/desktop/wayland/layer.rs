@@ -266,11 +266,11 @@ impl LayerMap {
                     })
                     .unwrap_or_else(|| (0, 0).into()),
             );
-            let zone = output_rect;
-            let mut zone: Rectangle<_, Logical> = Rectangle::new(
-                Point::new(Saturating(zone.loc.x), Saturating(zone.loc.y)),
-                Size::new(Saturating(zone.size.w), Saturating(zone.size.h)),
+            let full_rect: Rectangle<_, Logical> = Rectangle::new(
+                Point::new(Saturating(output_rect.loc.x), Saturating(output_rect.loc.y)),
+                Size::new(Saturating(output_rect.size.w), Saturating(output_rect.size.h)),
             );
+            let mut zone = full_rect;
             trace!("Arranging layers into {:?}", output_rect.size);
 
             let exclusive_surfaces = self
@@ -308,13 +308,7 @@ impl LayerMap {
 
                 let data = layer.cached_state();
 
-                let mut source = match data.exclusive_zone {
-                    ExclusiveZone::Exclusive(_) | ExclusiveZone::Neutral => zone,
-                    ExclusiveZone::DontCare => Rectangle::new(
-                        Point::new(Saturating(output_rect.loc.x), Saturating(output_rect.loc.y)),
-                        Size::new(Saturating(output_rect.size.w), Saturating(output_rect.size.h)),
-                    ),
-                };
+                let mut source = layer_source_rect(layer.layer(), data.exclusive_zone, full_rect, zone);
 
                 // adjust the copy rect to account for the margins
                 if data.anchor.contains(Anchor::LEFT) {
@@ -364,7 +358,9 @@ impl LayerMap {
 
                 let location: Point<i32, Logical> = (x.0, y.0).into();
 
-                if let ExclusiveZone::Exclusive(amount) = data.exclusive_zone {
+                if let ExclusiveZone::Exclusive(amount) = data.exclusive_zone
+                    && layer.layer() != WlrLayer::Background
+                {
                     let amount = Saturating(amount as i32);
 
                     match effective_exclusive_edge(&data) {
@@ -455,6 +451,20 @@ impl LayerMap {
     #[allow(clippy::len_without_is_empty)] //we don't need is_empty on that struct for now, mark as allow
     pub fn len(&self) -> usize {
         self.layers.len()
+    }
+}
+
+/// Background surfaces always cover the whole output, whatever exclusive zone they request.
+fn layer_source_rect(
+    layer: WlrLayer,
+    exclusive_zone: ExclusiveZone,
+    full_rect: Rectangle<Saturating<i32>, Logical>,
+    zone: Rectangle<Saturating<i32>, Logical>,
+) -> Rectangle<Saturating<i32>, Logical> {
+    if layer == WlrLayer::Background || matches!(exclusive_zone, ExclusiveZone::DontCare) {
+        full_rect
+    } else {
+        zone
     }
 }
 
@@ -763,6 +773,35 @@ impl WaylandFocus for LayerSurface {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn background_uses_full_rect_other_layers_use_zone() {
+        let full: Rectangle<Saturating<i32>, Logical> = Rectangle::new(
+            Point::new(Saturating(0), Saturating(0)),
+            Size::new(Saturating(1920), Saturating(1080)),
+        );
+        let zone: Rectangle<Saturating<i32>, Logical> = Rectangle::new(
+            Point::new(Saturating(0), Saturating(40)),
+            Size::new(Saturating(1920), Saturating(1040)),
+        );
+
+        assert_eq!(
+            layer_source_rect(WlrLayer::Background, ExclusiveZone::Exclusive(0), full, zone),
+            full
+        );
+        assert_eq!(
+            layer_source_rect(WlrLayer::Bottom, ExclusiveZone::DontCare, full, zone),
+            full
+        );
+        assert_eq!(
+            layer_source_rect(WlrLayer::Top, ExclusiveZone::Exclusive(40), full, zone),
+            zone
+        );
+        assert_eq!(
+            layer_source_rect(WlrLayer::Overlay, ExclusiveZone::Neutral, full, zone),
+            zone
+        );
+    }
 
     #[test]
     fn test_implied_exclusive_edge() {
